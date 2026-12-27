@@ -1,0 +1,8 @@
+*.o
+*.so
+build/
+dist/
+.results/
+.intermediates/
+docs/manuscript/
+.DS_Store

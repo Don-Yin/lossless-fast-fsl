@@ -1,0 +1,52 @@
+Licensing Overview for lossless-fast-fsl
+========================================
+
+This repository uses a clear two-track licence boundary so that original
+clean-room code remains permissively reusable while all modifications and
+integrated builds involving FSL 6.0.7.18 strictly honour the University of
+Oxford's FMRIB Software Library (FSL) Release 6.0 Non-Commercial Licence:
+
+1. Original Standalone Code (MIT License, below):
+   Applies to our original standalone C++17 / AVX-512 source files, headers
+   (excluding native/include/ordered-kissfft.h), unit tests, build scripts,
+   parity/FMA verification tools, figure scripts, and documentation.
+
+2. FSL 6.0.7.18 Modifications and Integrated Builds (LICENCE.FSL, Non-Commercial):
+   The unified patch files in native/patches/ (modifying FSL 6.0.7.18's
+   fsl-flirt, fsl-warpfns, fsl-fnirt, and fsl-miscmaths) and any binaries
+   compiled and linked against a local FSL 6.0.7.18 installation are strictly
+   for NON-COMMERCIAL academic and research use without financial return,
+   governed by the University of Oxford FSL Licence included verbatim in
+   LICENCE.FSL. All recipients are bound by the conditions of LICENCE.FSL.
+   No precompiled FSL-linked binaries are distributed; building requires a
+   separate, legally obtained local FSL 6.0.7.18 installation ($FSLDIR/src
+   and $FSLDIR/lib). For commercial licensing of FSL or FSL derivatives,
+   contact Oxford University Innovation (fsl@innovation.ox.ac.uk, Ref 9564).
+
+3. Third-Party Components:
+   native/include/ordered-kissfft.h is dual-licensed under Apache-2.0 AND
+   BSD-3-Clause (see THIRD_PARTY_LICENSES.md).
+
+------------------------------------------------------------------------
+
+MIT License (for Original Standalone Code Only)
+
+Copyright (c) 2026 Don Yin and Kamen A. Tsvetanov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

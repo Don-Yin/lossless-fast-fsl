@@ -1,0 +1,1384 @@
+--- a/fnirt.cpp
++++ b/fnirt.cpp
+@@ -74,7 +74,13 @@
+ #include <string>
+ #include <vector>
+ #include <algorithm>
++#include <cstring>
++#include <exception>
+ #include <memory>
++#include <thread>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ #include "armawrap/newmat.h"
+ #ifndef EXPOSE_TREACHEROUS
+ #define EXPOSE_TREACHEROUS           // To allow us to use .set_sform etc
+@@ -90,6 +96,7 @@
+ #include "fnirt_costfunctions.h"
+ #include "intensity_mappers.h"
+ #include "fnirtfns.h"
++#include "fnirt_prof.h"
+ 
+ using namespace std;
+ using namespace NEWMAT;
+@@ -114,12 +121,41 @@
+     exit(EXIT_FAILURE);
+   }
+ 
+-  // Read --ref and --in volumes
++  const char* pio_env = std::getenv("FNIRT_PAR_IO_V23");
++  const bool par_io_v23 = !(pio_env && std::strcmp(pio_env, "0") == 0);
++  const char* dark_env = std::getenv("FNIRT_DARK_V23");
++  const bool dark_v23 = !(dark_env && std::strcmp(dark_env, "0") == 0);
++
++  // Read --ref and --in (and explicit --refmask when active) in parallel (D3, FNIRT_PAR_IO_V23=1)!
+   std::shared_ptr<volume<float> >     ref(new volume<float>);
+   std::shared_ptr<volume<float> >     obj(new volume<float>);
++  std::shared_ptr<volume<char> >      pre_refmask;
++  bool pre_refmask_ok = false;
++  const bool want_pre_refmask = par_io_v23 && clp->UseRefMask(1) && clp->RefMask().length() > 0;
+   try {
+-    read_volume(*ref,clp->Ref());
+-    read_volume(*obj,clp->Obj());
++    if (par_io_v23) {
++      if (want_pre_refmask) pre_refmask = std::make_shared<volume<char> >();
++      std::exception_ptr ex_ref, ex_obj;
++      #pragma omp parallel sections
++      {
++        #pragma omp section
++        { try { read_volume(*ref, clp->Ref()); } catch (...) { ex_ref = std::current_exception(); } }
++        #pragma omp section
++        { try { read_volume(*obj, clp->Obj()); } catch (...) { ex_obj = std::current_exception(); } }
++        #pragma omp section
++        {
++          if (want_pre_refmask) {
++            try { read_volume(*pre_refmask, clp->RefMask()); pre_refmask_ok = true; }
++            catch (...) { pre_refmask_ok = false; }
++          }
++        }
++      }
++      if (ex_ref) std::rethrow_exception(ex_ref);
++      if (ex_obj) std::rethrow_exception(ex_obj);
++    } else {
++      read_volume(*ref,clp->Ref());
++      read_volume(*obj,clp->Obj());
++    }
+   }
+   catch (const std::exception& error) {
+     cerr << "Error occurred when reading --ref or --obj file" << endl;
+@@ -145,16 +181,47 @@
+   std::shared_ptr<NonlinParam>        nlpar;
+   double                                objmean = 0.0;
+   try {
+-    // Create refmask as combination of explicit and implicit masks.
++    // Create refmask as combination of explicit and implicit masks (reusing pre-read volume when ready!).
+     std::shared_ptr<volume<char> > refmask;
+-    if (clp->UseRefMask(1)) refmask = make_mask(clp->RefMask(),InclusiveMask,*ref,clp->UseImplicitRefMask(),clp->ImplicitRefValue());
+-    else refmask = make_mask(clp->RefMask(),IgnoreMask,*ref,clp->UseImplicitRefMask(),clp->ImplicitRefValue());
++    if (clp->UseRefMask(1) && pre_refmask_ok && pre_refmask &&
++        pre_refmask->xsize() == ref->xsize() && pre_refmask->ysize() == ref->ysize() && pre_refmask->zsize() == ref->zsize()) {
++      const size_t nvm = static_cast<size_t>(pre_refmask->nvoxels());
++      char* mp = pre_refmask->nsfbegin();
++      int bad_bin = 0;
++      #pragma omp parallel for schedule(static) reduction(|:bad_bin)
++      for (size_t i = 0; i < nvm; ++i) {
++        if (mp[i] != 1 && mp[i] != 0) bad_bin = 1;
++      }
++      if (bad_bin) throw fnirt_error("make_mask: Mask must be binary");
++      if (clp->UseImplicitRefMask()) {
++        const float* rp = ref->fbegin();
++        const double impv = clp->ImplicitRefValue();
++        #pragma omp parallel for schedule(static)
++        for (size_t i = 0; i < nvm; ++i) {
++          if (std::fabs(double(rp[i]) - impv) < 1e-16) mp[i] = 0;
++        }
++      }
++      refmask = pre_refmask;
++    } else if (clp->UseRefMask(1)) {
++      refmask = make_mask(clp->RefMask(),InclusiveMask,*ref,clp->UseImplicitRefMask(),clp->ImplicitRefValue());
++    } else {
++      refmask = make_mask(clp->RefMask(),IgnoreMask,*ref,clp->UseImplicitRefMask(),clp->ImplicitRefValue());
++    }
+ 
+     // Normalise ref and obj global mean to 100
+     double refmean = spmlike_mean(*ref);
+     objmean = spmlike_mean(*obj);
+-    (*ref) *= (100.0/refmean);
+-    (*obj) *= (100.0/objmean);
++    {
++      const float rs = static_cast<float>(100.0 / refmean);
++      const float os = static_cast<float>(100.0 / objmean);
++      const size_t nref = size_t(ref->xsize()) * ref->ysize() * ref->zsize();
++      const size_t nobj = size_t(obj->xsize()) * obj->ysize() * obj->zsize();
++      float* rp = ref->nsfbegin(); float* op = obj->nsfbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t i = 0; i < nref; ++i) rp[i] *= rs;
++      #pragma omp parallel for schedule(static)
++      for (size_t i = 0; i < nobj; ++i) op[i] *= os;
++    }
+ 
+     // Create objmask as a combination of explicit and implicit masks.
+     std::shared_ptr<volume<char> > objmask;
+@@ -167,8 +234,12 @@
+     // Set up model for intensity mapping
+     std::shared_ptr<IntensityMapper>   mymapper = init_intensity_mapper(*clp);
+ 
+-    // Create cost-function object
+-    cf = std::shared_ptr<SSD_fnirt_CF>(new SSD_fnirt_CF(*ref,*obj,clp->Affine(),field,mymapper));
++    // Create cost-function object (D3: zero-copy shared_ptr ctor when --iout is unset!)
++    if (dark_v23 && clp->ObjOutFname().empty()) {
++      cf = std::shared_ptr<SSD_fnirt_CF>(new SSD_fnirt_CF(ref,obj,clp->Affine(),field,mymapper));
++    } else {
++      cf = std::shared_ptr<SSD_fnirt_CF>(new SSD_fnirt_CF(*ref,*obj,clp->Affine(),field,mymapper));
++    }
+     cf->SetVerbose(clp->Verbose());
+     cf->SetRegularisationModel(clp->RegularisationModel());
+     cf->SetLambda(clp->Lambda(1));
+@@ -181,13 +252,17 @@
+     if (clp->Debug()) cf->SetDebug(clp->Debug());
+ 
+     // Smooth and sub-sample
+-    cf->SmoothRef(clp->RefFWHM(1));
+-    cf->SmoothObj(clp->ObjFWHM(1));
+-    cf->SubsampleRef(clp->SubSampling(1));
++    { fnirt_prof::Scope _sp("L1_smooth_prep"); cf->SmoothRef(clp->RefFWHM(1)); cf->SmoothObj(clp->ObjFWHM(1)); cf->SubsampleRef(clp->SubSampling(1)); }
+ 
+     // Set masks (if any)
+-    if (refmask) cf->SetRefMask(*refmask);
+-    if (objmask) cf->SetObjMask(*objmask);
++    if (refmask) {
++      if (dark_v23) cf->SetRefMask(refmask);
++      else cf->SetRefMask(*refmask);
++    }
++    if (objmask) {
++      if (dark_v23) cf->SetObjMask(objmask);
++      else cf->SetObjMask(*objmask);
++    }
+ 
+     // Check if we should include point-lists in the warping
+     if (clp->RefPointList().length()) {
+@@ -214,8 +289,10 @@
+   // And now find parameters for the first level of subsampling
+   try {
+     // MISCMATHS::NonlinOut status = nonlin(*nlpar,*cf);
+-    nonlin(*nlpar,*cf);
+-    if (!constrain_warpfield(*cf,*clp,5)) { // N.B. arbitrary number 5
++    { fnirt_prof::Scope _s("L1_nonlin"); nonlin(*nlpar,*cf); }
++    bool ok1 = false;
++    { fnirt_prof::Scope _s("L1_constrain"); ok1 = constrain_warpfield(*cf,*clp,5); }
++    if (!ok1) { // N.B. arbitrary number 5
+       std::pair<double,double> range = cf->JacobianRange();
+       cout << "Warning, Jacobian not within prescribed range. Prescription is " << clp->JacLowerBound() << " -- " << clp->JacUpperBound();
+       cout << " and obtained range is " << range.first << " -- " << range.second << endl;
+@@ -248,8 +325,9 @@
+       }
+ 
+       // New smoothness
+-      if (clp->RefFWHM(ssl) != clp->RefFWHM(ssl-1)) cf->SmoothRef(clp->RefFWHM(ssl));
+-      if (clp->ObjFWHM(ssl) != clp->ObjFWHM(ssl-1)) cf->SmoothObj(clp->ObjFWHM(ssl));
++      { fnirt_prof::Scope _sp("L" + std::to_string(ssl) + "_smooth_prep");
++        if (clp->RefFWHM(ssl) != clp->RefFWHM(ssl-1)) cf->SmoothRef(clp->RefFWHM(ssl));
++        if (clp->ObjFWHM(ssl) != clp->ObjFWHM(ssl-1)) cf->SmoothObj(clp->ObjFWHM(ssl)); }
+ 
+       // New subsampling
+       if (clp->Verbose()) cout << "Setting subsampling" << endl;
+@@ -267,8 +345,10 @@
+       nlpar->SetMaxIter(clp->MaxIter(ssl));
+ 
+       // MISCMATHS::NonlinOut status = nonlin(*nlpar,*cf);
+-      nonlin(*nlpar,*cf);
+-      if (!constrain_warpfield(*cf,*clp,10)) { // N.B. arbitrary number 10
++      { fnirt_prof::Scope _s("L" + std::to_string(ssl) + "_nonlin"); nonlin(*nlpar,*cf); }
++      bool ok_l = false;
++      { fnirt_prof::Scope _s("L" + std::to_string(ssl) + "_constrain"); ok_l = constrain_warpfield(*cf,*clp,10); }
++      if (!ok_l) { // N.B. arbitrary number 10
+         std::pair<double,double> range = cf->JacobianRange();
+         cout << "Warning, Jacobian not within prescribed range. Prescription is " << clp->JacLowerBound() << " -- " << clp->JacUpperBound();
+         cout << " and obtained range is " << range.first << " -- " << range.second << endl;
+@@ -287,9 +367,26 @@
+ 
+   // Save everything we have been asked to save
+   try {
+-    cf->SaveDefCoefs(clp->CoefFname());                                      // Coefficients
+-    if (clp->FieldFname().length()) cf->SaveDefFields(clp->FieldFname());    // Field
+-    if (clp->JacFname().length()) cf->SaveJacobian(clp->JacFname());         // Jacobian
++    fnirt_prof::Scope _s_save("save_outputs");
++    if (par_io_v23 && clp->JacFname().length() && !clp->Verbose() &&
++        clp->CoefFname() != clp->JacFname() && !clp->FieldFname().length()) {
++      // D2: Overlap SaveDefCoefs (single-threaded deflate) || SaveJacobian (8-core Jac + deflate)!
++      std::exception_ptr ex_coef, ex_jac;
++      std::thread t_coef([&]() {
++        try { cf->SaveDefCoefs(clp->CoefFname()); }
++        catch (...) { ex_coef = std::current_exception(); }
++      });
++      try { cf->SaveJacobian(clp->JacFname()); }
++      catch (...) { ex_jac = std::current_exception(); }
++      t_coef.join();
++      if (ex_coef) std::rethrow_exception(ex_coef);
++      if (ex_jac) std::rethrow_exception(ex_jac);
++      if (clp->FieldFname().length()) cf->SaveDefFields(clp->FieldFname());
++    } else {
++      cf->SaveDefCoefs(clp->CoefFname());                                      // Coefficients
++      if (clp->FieldFname().length()) cf->SaveDefFields(clp->FieldFname());    // Field
++      if (clp->JacFname().length()) cf->SaveJacobian(clp->JacFname());         // Jacobian
++    }
+     if (clp->RefOutFname().length()) cf->SaveScaledRef(clp->RefOutFname());  // Intensity modulated ref scan
+     // Intensity-mapping
+     if (clp->IntensityMappingFname().length()) cf->SaveIntensityMapping(clp->IntensityMappingFname());
+@@ -306,5 +403,6 @@
+     exit(EXIT_FAILURE);
+   }
+ 
++  fnirt_prof::dump_json(std::getenv("FNIRT_PROFILE_JSON"));
+   exit(EXIT_SUCCESS);  // R.I.P.
+ }
+--- a/fnirt_costfunctions.h
++++ b/fnirt_costfunctions.h
+@@ -315,6 +315,8 @@
+ 
+   // Calculate resulting mask
+   virtual const NEWIMAGE::volume<char>& Mask() const;
++  // D1: Cached AVX-512 exact mask.sum() (@mask_sum_int64_eq_newimage_sum [live])
++  unsigned int CachedMaskSum() const;
+ 
+   // Get resampled object image.
+   virtual const NEWIMAGE::volume<float>& Robj() const;
+@@ -429,6 +431,8 @@
+   mutable bool                                          robjmask_updated;    // True if robjmask accurately reflects df
+   mutable std::shared_ptr<NEWIMAGE::volume<char> >    totmask;             // Total mask, only used if refmask and/or objmask is set.
+   mutable bool                                          totmask_updated;
++  mutable int64_t                                       cached_mask_sum_val;
++  mutable bool                                          cached_mask_sum_valid;
+   mutable std::shared_ptr<NEWIMAGE::volume4D<float> > robj_deriv;          // Derivative of object image at resampled points.
+   mutable bool                                          robj_deriv_updated;  // True if derivatives accurately reflects current df
+   mutable std::shared_ptr<NEWIMAGE::volume4D<float> > ref_deriv;           // Derivative of reference image in native space
+--- a/fnirt_costfunctions.cpp
++++ b/fnirt_costfunctions.cpp
+@@ -88,9 +88,33 @@
+ #include "warpfns/fnirt_file_writer.h"
+ #include "matching_points.h"
+ #include "fnirt_costfunctions.h"
++#include "research-wide-field.h"
++#include <cstdlib>
++#include <cstring>
+ 
+ 
+-#include "fnirtfns.h"  // For debugging
++#include "fnirtfns.h"
++#include "fnirt_prof.h"
++#include "direct_sell_hessian.h"
++#include "host_v18.hpp"
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++static inline bool fnirt_dark_v23_enabled() {
++  static const bool on = []() {
++    const char* e = std::getenv("FNIRT_DARK_V23");
++    return !(e && std::strcmp(e, "0") == 0);
++  }();
++  return on;
++}
++static inline unsigned fnirt_nthr() {
++#ifdef _OPENMP
++  return static_cast<unsigned>(std::max(1, omp_get_max_threads()));
++#else
++  return 1;
++#endif
++}
++  // For debugging
+ 
+ 
+ #ifndef SQR
+@@ -161,12 +185,39 @@
+   // df is a volume representation of the field
+   df = std::shared_ptr<NEWIMAGE::volume<float> >(new NEWIMAGE::volume<float>(RefSz_x(),RefSz_y(),RefSz_z(),df_field.size()));
+   df->copyproperties(*ssvref); //for header info
+-  for (unsigned int i=0; i<df_field.size(); i++) {
+-    NEWIMAGE::ShadowVolume<float> tmpVol((*df)[i]);
+-    //(*df)[i] = 0.0;
+-    tmpVol=0.0;
+-    df_field[i]->AsVolume(tmpVol);
+-    //df_field[i]->AsVolume((*df)[i]);
++  {
++    const size_t nv = size_t(RefSz_x()) * RefSz_y() * RefSz_z();
++    bool all_zero = (df_field.size() == 3);
++    NEWMAT::ColumnVector subp[3];
++    for (int i = 0; i < 3 && all_zero; ++i) {
++      subp[i] = *(df_field[i]->GetCoef());
++      const double* cp = subp[i].Store();
++      for (int k = 0; k < subp[i].Nrows(); ++k) { if (cp[k] != 0.0) { all_zero = false; break; } }
++    }
++    if (all_zero) {
++      std::memset(df->nsfbegin(), 0, 3 * nv * sizeof(float));
++    } else if (df_field.size() == 3) {
++      for (int i = 0; i < 3; ++i) subp[i] = *(df_field[i]->GetCoef());
++      if (!(df->tsize() == 3 && asvol22::guarded_as_volume_3axis_direct_v22(df_field, subp, df->nsfbegin()))) {
++        NEWIMAGE::volume<float> outv[3];
++        for (int i = 0; i < 3; ++i) {
++          outv[i].reinitialize(RefSz_x(), RefSz_y(), RefSz_z());
++          outv[i].copyproperties(*ssvref);
++        }
++        if (!direct_hessian::as_volume_3axis(df_field, subp, outv)) {
++          #pragma omp parallel for schedule(static)
++          for (int i = 0; i < 3; ++i) df_field[i]->AsVolume(outv[i]);
++        }
++        float* dst = df->nsfbegin();
++        for (int i = 0; i < 3; ++i) std::memcpy(dst + size_t(i) * nv, outv[i].fbegin(), nv * sizeof(float));
++      }
++    } else {
++      for (unsigned int i = 0; i < df_field.size(); ++i) {
++        NEWIMAGE::ShadowVolume<float> tmpVol((*df)[i]);
++        tmpVol = 0.0;
++        df_field[i]->AsVolume(tmpVol);
++      }
++    }
+   }
+   // Various optional fields that have not yet been defined
+   ref_fwhm = 0.0;                               // No smoothing yet
+@@ -185,6 +236,8 @@
+   robj_updated = false;                         // Need to recalculate Robj
+   robjmask_updated = false;                     // Need to recalculate Robj mask
+   totmask_updated = false;                      // Need to recalculate Total mask
++  cached_mask_sum_val = 0;
++  cached_mask_sum_valid = false;
+   robj_deriv_updated = false;                   // Need to recalculate derivatives of Robj
+ }
+ 
+@@ -220,7 +273,11 @@
+   NEWIMAGE::volume<float>   jac(RefSz_x(),RefSz_y(),RefSz_z());
+   jac = Ref();        // To get header-info
+   jac = 0.0;          // Blank it
+-  deffield2jacobian(DefField(0),DefField(1),DefField(2),jac); // Defined in fnirt_file_reader.h
++  if (!(fnirt_dark_v23_enabled() &&
++        direct_hessian::fused_deffield2jacobian_impl_v22(
++            DefField(0), DefField(1), DefField(2), NEWMAT::IdentityMatrix(4), &jac, nullptr, nullptr))) {
++    deffield2jacobian(DefField(0),DefField(1),DefField(2),jac); // Defined in fnirt_file_reader.h
++  }
+ 
+   if (Verbose()) cout << "Saving Jacobian map to " << fname << endl;
+   jac.setDisplayMaximumMinimum(0.0,0.0);
+@@ -316,19 +373,22 @@
+ 
+ std::pair<double,double> fnirt_CF::JacobianRange() const
+ {
+-  NEWIMAGE::volume<float>   jac(RefSz_x(),RefSz_y(),RefSz_z());
+-  jac = Ref();        // To get header-info
+-  jac = 0.0;          // Blank it
+-  deffield2jacobian(DefField(0),DefField(1),DefField(2),AffineMat(),jac); // Defined in fnirt_file_reader.h
+-  std::pair<double,double>  rng;
+-  rng.first = jac.min();
+-  rng.second = jac.max();
+-
+-  return(rng);
++  fnirt_prof::Scope _sp_jr("fjr_jacobian_range");
++  std::pair<double,double> rng;
++  if (direct_hessian::fused_jacobian_minmax(DefField(0), DefField(1), DefField(2), AffineMat(), rng)) {
++    return rng;
++  }
++  NEWIMAGE::volume<float> jac(RefSz_x(), RefSz_y(), RefSz_z());
++  jac = Ref(); jac = 0.0;
++  deffield2jacobian(DefField(0), DefField(1), DefField(2), AffineMat(), jac);
++  rng.first = jac.min(); rng.second = jac.max();
++  return rng;
+ }
+ 
+ void fnirt_CF::ForceJacobianRange(double minj, double maxj) const
+ {
++  fnirt_prof::Scope _sp_fjr("force_jac_range");
++  auto _t_pw0 = std::chrono::steady_clock::now();
+   // To speed things up the field will be extended outside
+   // the "valid" FOV to a size that allows for a fast FFT.
+   unsigned int Nx, Ny, Nz;
+@@ -339,7 +399,9 @@
+   xoff = (Nx-RefSz_x())/2; yoff = (Ny-RefSz_y())/2; zoff = (Nz-RefSz_z())/2;
+   NEWIMAGE::volume4D<float>   defvol(Nx,Ny,Nz,3);
+   defvol.setdims(RefVxs_x(),RefVxs_y(),RefVxs_z(),1);
+-  for (unsigned int v=0; v<3; v++) {
++  const char* wide=std::getenv("FNIRT_RESEARCH_WIDE_GEOMETRY");
++  if(wide && std::strcmp(wide,"1")==0)research_wide::fill(df_field,df.get(),defvol,xoff,yoff,zoff);
++  else for (unsigned int v=0; v<3; v++) {
+     for (unsigned int k=0; k<Nz; k++) {
+       for (unsigned int j=0; j<Ny; j++) {
+ 	for (unsigned int i=0; i<Nx; i++) {
+@@ -355,9 +417,12 @@
+     NEWIMAGE::ShadowVolume<float> tmpVol(defvol[i]);
+     add_affine_part(AffineMat(),i,tmpVol);
+   }
+-  convertwarp_rel2abs(defvol);
+-  constrain_topology(defvol,minj,maxj);
+-  convertwarp_abs2rel(defvol);
++  convertwarp_rel2abs(defvol, Utilities::NoOfThreads(fnirt_nthr()));
++  fnirt_prof::store()["fjr_peekwide_prep"].s += std::chrono::duration<double>(std::chrono::steady_clock::now() - _t_pw0).count();
++  fnirt_prof::store()["fjr_peekwide_prep"].calls += 1;
++  { fnirt_prof::Scope _sp_ct("fjr_constrain_topology"); constrain_topology(defvol,minj,maxj); }
++  auto _t_sdf0 = std::chrono::steady_clock::now();
++  convertwarp_abs2rel(defvol, Utilities::NoOfThreads(fnirt_nthr()));
+   for (unsigned int i=0; i<3; i++) {
+     NEWIMAGE::ShadowVolume<float> tmpVol(defvol[i]);
+     remove_affine_part(AffineMat(),i,tmpVol);
+@@ -366,17 +431,23 @@
+   // to the "valid" FOV.
+   NEWIMAGE::volume4D<float>   cvol(RefSz_x(),RefSz_y(),RefSz_z(),3);
+   cvol.setdims(RefVxs_x(),RefVxs_y(),RefVxs_z(),1);
+-  for (unsigned int v=0; v<3; v++) {
+-    for (unsigned int k=0; k<RefSz_z(); k++) {
+-      for (unsigned int j=0; j<RefSz_y(); j++) {
+-	for (unsigned int i=0; i<RefSz_x(); i++) {
+-          cvol(i,j,k,v) = defvol(i+xoff,j+yoff,k+zoff,v);
+-	}
+-      }
+-    }
++  {
++    const unsigned rx_c = RefSz_x(), ry_c = RefSz_y(), rz_c = RefSz_z();
++    const size_t cpl = size_t(rx_c) * ry_c, ccnt = cpl * rz_c;
++    const size_t dpl = size_t(Nx) * Ny, dcnt = dpl * Nz;
++    float* cptr = cvol.nsfbegin();
++    const float* dptr = defvol.fbegin();
++    #pragma omp parallel for collapse(3) schedule(static)
++    for (unsigned v = 0; v < 3; ++v)
++      for (unsigned k = 0; k < rz_c; ++k)
++        for (unsigned j = 0; j < ry_c; ++j)
++          std::memcpy(cptr + v * ccnt + k * cpl + size_t(j) * rx_c,
++                      dptr + v * dcnt + (k + zoff) * dpl + size_t(j + yoff) * Nx + xoff,
++                      rx_c * sizeof(float));
+   }
+-  // Set the constrained field as our "new" field
+-  SetDefField(cvol);
++  { fnirt_prof::Scope _sp_sdf("fjr_set_def_field"); SetDefField(cvol); }
++  fnirt_prof::store()["fjr_post_and_setdef"].s += std::chrono::duration<double>(std::chrono::steady_clock::now() - _t_sdf0).count();
++  fnirt_prof::store()["fjr_post_and_setdef"].calls += 1;
+ }
+ 
+ void fnirt_CF::SubsampleRef(const std::vector<unsigned int>& ss)
+@@ -395,10 +466,29 @@
+       cout << "New Voxel Size: " << new_vxs[0] << " " << new_vxs[1] << " " << new_vxs[2] << endl;
+     }
+ 
+-    // Resample field
+-    for (unsigned int i=0; i<df_field.size(); i++) {
+-      std::shared_ptr<BASISFIELD::basisfield> tmp = df_field[i]->ZoomField(ss2ms(ss),ss2vxs(ss));
+-      df_field[i] = tmp;
++    // Resample field (D3: parallel 3-axis ZoomField with precomputed target dims!)
++    {
++      const std::vector<unsigned int> z_ms = ss2ms(ss);
++      const std::vector<double> z_vxs = ss2vxs(ss);
++      if (fnirt_dark_v23_enabled() && df_field.size() == 3) {
++        std::shared_ptr<BASISFIELD::basisfield> zoomed[3];
++        std::exception_ptr ex[3];
++        #pragma omp parallel for schedule(static, 1)
++        for (int i = 0; i < 3; ++i) {
++          try {
++            zoomed[i] = df_field[static_cast<size_t>(i)]->ZoomField(z_ms, z_vxs);
++          } catch (...) {
++            ex[i] = std::current_exception();
++          }
++        }
++        for (int i = 0; i < 3; ++i) { if (ex[i]) std::rethrow_exception(ex[i]); }
++        for (int i = 0; i < 3; ++i) df_field[static_cast<size_t>(i)] = std::move(zoomed[i]);
++      } else {
++        for (unsigned int i=0; i<df_field.size(); i++) {
++          std::shared_ptr<BASISFIELD::basisfield> tmp = df_field[i]->ZoomField(z_ms, z_vxs);
++          df_field[i] = tmp;
++        }
++      }
+     }
+ 
+     // Inform intensity-mapper of new dimensions
+@@ -407,9 +497,28 @@
+     // Resize volume representation of field
+     df = std::shared_ptr<NEWIMAGE::volume4D<float> >(new NEWIMAGE::volume4D<float>(RefSz_x(),RefSz_y(),RefSz_z(),df_field.size()));
+     copybasicproperties(*ssvref,(*df));
+-    for (unsigned int i=0; i<df_field.size(); i++) {
+-      NEWIMAGE::ShadowVolume<float>tmpVol ((*df)[i]);
+-      df_field[i]->AsVolume(tmpVol);
++    if (df_field.size() == 3) {
++      const size_t nv = size_t(RefSz_x()) * RefSz_y() * RefSz_z();
++      NEWMAT::ColumnVector subp[3];
++      for (int i = 0; i < 3; ++i) subp[i] = *(df_field[i]->GetCoef());
++      if (!(df->tsize() == 3 && asvol22::guarded_as_volume_3axis_direct_v22(df_field, subp, df->nsfbegin()))) {
++        NEWIMAGE::volume<float> outv[3];
++        for (int i = 0; i < 3; ++i) {
++          outv[i].reinitialize(RefSz_x(), RefSz_y(), RefSz_z());
++          outv[i].copyproperties(*ssvref);
++        }
++        if (!direct_hessian::as_volume_3axis(df_field, subp, outv)) {
++          #pragma omp parallel for schedule(static)
++          for (int i = 0; i < 3; ++i) df_field[i]->AsVolume(outv[i]);
++        }
++        float* dst = df->nsfbegin();
++        for (int i = 0; i < 3; ++i) std::memcpy(dst + size_t(i) * nv, outv[i].fbegin(), nv * sizeof(float));
++      }
++    } else {
++      for (unsigned int i = 0; i < df_field.size(); ++i) {
++        NEWIMAGE::ShadowVolume<float> tmpVol((*df)[i]);
++        df_field[i]->AsVolume(tmpVol);
++      }
+     }
+ 
+     // Resize robj, robjmask and datamask
+@@ -421,6 +530,7 @@
+     robjmask_updated = false;
+     datamask = std::shared_ptr<NEWIMAGE::volume<char> >(new NEWIMAGE::volume<char>(RefSz_x(),RefSz_y(),RefSz_z()));
+     copybasicproperties(*ssvref,*datamask);
++    cached_mask_sum_valid = false;
+ 
+     // Free up memory from old derivatives
+     if (robj_deriv) {
+@@ -509,6 +619,7 @@
+     copybasicproperties(*ssvref,*totmask);
+   }
+   totmask_updated = false;
++  cached_mask_sum_valid = false;
+ }
+ 
+ void fnirt_CF::SetObjMask(const NEWIMAGE::volume<char>& mask)
+@@ -533,6 +644,7 @@
+     copybasicproperties(*ssvref,*totmask);
+   }
+   totmask_updated = false;
++  cached_mask_sum_valid = false;
+ }
+ 
+ NEWMAT::ColumnVector fnirt_CF::GetDefFieldParams(int  findx) const
+@@ -562,9 +674,10 @@
+     if (translate_interp_type(svobj->getinterpolationmethod()) != InterpolationType()) {
+       svobj->setinterpolationmethod(translate_interp_type(InterpolationType()));
+     }
+-    general_transform(*svobj,aff,*df,*robj,*datamask);
++    { fnirt_prof::Scope _sgt("cf_general_transform"); general_transform(*svobj,aff,*df,*robj,*datamask,Utilities::NoOfThreads(fnirt_nthr())); }
+     robj_updated = true;
+     totmask_updated = false;
++    cached_mask_sum_valid = false;
+   }
+ }
+ 
+@@ -575,6 +688,7 @@
+     general_transform(*objmask,aff,*df,*robjmask);
+     robjmask_updated = true;
+     totmask_updated = false;
++    cached_mask_sum_valid = false;
+   }
+ }
+ 
+@@ -597,10 +711,11 @@
+     if (translate_interp_type(svobj->getinterpolationmethod()) != InterpolationType()) {
+       svobj->setinterpolationmethod(translate_interp_type(InterpolationType()));
+     }
+-    general_transform_3partial(*svobj,aff,*df,*robj,*robj_deriv,*datamask);
++    { fnirt_prof::Scope _sgt3("grad_general_transform_3p"); general_transform_3partial(*svobj,aff,*df,*robj,*robj_deriv,*datamask,Utilities::NoOfThreads(fnirt_nthr())); }
+     (*robj_deriv)[0] /= ObjVxs_x();
+     (*robj_deriv)[1] /= ObjVxs_y();
+     (*robj_deriv)[2] /= ObjVxs_z();
++    cached_mask_sum_valid = false;
+     if (!robj_updated) {robj_updated=true; totmask_updated=false;}
+     robj_deriv_updated = true;
+   }
+@@ -658,16 +773,28 @@
+     if (!totmask_updated) {
+       update_robj();      // Bring data mask up to date
+       update_robjmask();  // Bring object mask up to date
+-      // Now combine the masks
+-      for (unsigned int k=0; k<RefSz_z(); k++) {
+-        for (unsigned int j=0; j<RefSz_y(); j++) {
+-          for (unsigned int i=0; i<RefSz_x(); i++) {
+-            (*totmask)(i,j,k) = (ssrefmask) ? (*datamask)(i,j,k) & (*ssrefmask)(i,j,k) : (*datamask)(i,j,k);
+-            if (objmask) {(*totmask)(i,j,k) = ((*robjmask)(i,j,k)>0.5) ? (*totmask)(i,j,k) : 0;}
+-          }
+-        }
++      const size_t nv = size_t(RefSz_x()) * RefSz_y() * RefSz_z();
++      char* tm = totmask->nsfbegin();
++      const char* dm = datamask->fbegin();
++      const char* sm = ssrefmask ? ssrefmask->fbegin() : nullptr;
++      const char* om = objmask ? robjmask->fbegin() : nullptr;
++      int64_t msum = 0;
++      int neg_any = 0;
++      #pragma omp parallel for schedule(static) reduction(+:msum) reduction(|:neg_any)
++      for (size_t idx = 0; idx < nv; ++idx) {
++        char v = sm ? static_cast<char>(dm[idx] & sm[idx]) : dm[idx];
++        if (om && !(om[idx] > 0.5)) v = 0;
++        tm[idx] = v;
++        if (v < 0) neg_any = 1;
++        msum += static_cast<int64_t>(v);
+       }
+       totmask_updated = true;
++      if (!neg_any && nv <= (1ULL << 30)) {
++        cached_mask_sum_val = msum;
++        cached_mask_sum_valid = true;
++      } else {
++        cached_mask_sum_valid = false;
++      }
+     }
+     return(*totmask);
+   }
+@@ -675,6 +802,60 @@
+   return(*datamask);
+ }
+ 
++// D1: Cached AVX-512 _mm512_sad_epu8 exact int64 mask.sum() (@mask_sum_int64_eq_newimage_sum [live])
++unsigned int fnirt_CF::CachedMaskSum() const
++{
++  const NEWIMAGE::volume<char>& m = Mask();
++  if (!fnirt_dark_v23_enabled()) {
++    return static_cast<unsigned int>(m.sum());
++  }
++  if (cached_mask_sum_valid) {
++    return static_cast<unsigned int>(cached_mask_sum_val);
++  }
++  const size_t nv = static_cast<size_t>(m.nvoxels());
++  if (nv > (1ULL << 30)) {
++    return static_cast<unsigned int>(m.sum());
++  }
++  const char* p = m.fbegin();
++  int64_t total = 0;
++  int neg_any = 0;
++#if defined(__AVX512BW__)
++  const size_t n64 = nv & ~size_t(63);
++  #pragma omp parallel reduction(+:total) reduction(|:neg_any)
++  {
++    const __m512i vz = _mm512_setzero_si512();
++    __m512i acc = vz;
++    __m512i or_sign = vz;
++    #pragma omp for schedule(static) nowait
++    for (size_t i = 0; i < n64; i += 64) {
++      const __m512i vm = _mm512_loadu_si512(reinterpret_cast<const void*>(p + i));
++      or_sign = _mm512_or_si512(or_sign, vm);
++      acc = _mm512_add_epi64(acc, _mm512_sad_epu8(vm, vz));
++    }
++    if (_mm512_movepi8_mask(or_sign) != 0) neg_any = 1;
++    alignas(64) uint64_t lanes[8];
++    _mm512_store_si512(reinterpret_cast<void*>(lanes), acc);
++    for (int l = 0; l < 8; ++l) total += static_cast<int64_t>(lanes[l]);
++  }
++  for (size_t i = n64; i < nv; ++i) {
++    if (p[i] < 0) neg_any = 1;
++    total += static_cast<int64_t>(p[i]);
++  }
++#else
++  #pragma omp parallel for schedule(static) reduction(+:total) reduction(|:neg_any)
++  for (size_t i = 0; i < nv; ++i) {
++    if (p[i] < 0) neg_any = 1;
++    total += static_cast<int64_t>(p[i]);
++  }
++#endif
++  if (neg_any) {
++    return static_cast<unsigned int>(m.sum());
++  }
++  cached_mask_sum_val = total;
++  cached_mask_sum_valid = true;
++  return static_cast<unsigned int>(total);
++}
++
+ void fnirt_CF::SetDefField(const NEWIMAGE::volume4D<float>& vfield) const
+ {
+   if (vfield.xsize() != int(RefSz_x()) || vfield.ysize() != int(RefSz_y()) || vfield.zsize() != int(RefSz_z())) {
+@@ -684,13 +865,28 @@
+     throw FnirtException("fnirt_CF::SetDefField: Voxel-size mismatch between current field field and parameter vector");
+   }
+   // Might want to introduce check for equality in future
+-  for (unsigned int i=0; i<df_field.size(); i++) {
+-    df_field[i]->Set(vfield[i]);
+-    NEWIMAGE::ShadowVolume<float> tmpVol((*df)[i]);
+-    df_field[i]->AsVolume(tmpVol);   // N.B. may not be identical to vfield[i]
++  if (!(df->tsize() == 3 && asvol22::set_def_field_3axis_v22(df_field, vfield, df->nsfbegin()))) {
++    NEWIMAGE::volume<float> v0 = vfield[0], v1 = vfield[1], v2 = vfield[2];
++    NEWIMAGE::volume<float> outv[3];
++    NEWIMAGE::volume<float>* inv[3] = {&v0, &v1, &v2};
++    for (int i = 0; i < 3; ++i) { outv[i].reinitialize(RefSz_x(), RefSz_y(), RefSz_z()); outv[i].copyproperties(*ssvref); }
++    if (!host18::set_def_field_3axis(df_field, inv, outv)) {
++      #pragma omp parallel for schedule(static)
++      for (int i = 0; i < 3; ++i) {
++        df_field[i]->Set(*inv[i]);
++      }
++      NEWMAT::ColumnVector subp[3];
++      for (int i = 0; i < 3; ++i) subp[i] = *(df_field[i]->GetCoef());
++      if (!direct_hessian::as_volume_3axis(df_field, subp, outv)) {
++        #pragma omp parallel for schedule(static)
++        for (int i = 0; i < 3; ++i) df_field[i]->AsVolume(outv[i]);
++      }
++    }
++    for (int i = 0; i < 3; ++i) (*df)[i] = outv[i];
+   }
+   robj_updated = false;
+   robj_deriv_updated = false;
++  cached_mask_sum_valid = false;
+   if (objmask) {
+     totmask_updated = false;
+     robjmask_updated = false;
+@@ -707,13 +903,29 @@
+   }
+ 
+   if (!sameasold) {
+-    for (int i=0; i<int(df_field.size()); i++) {
+-      df_field[i]->SetCoef(p.Rows(i*DefCoefSz()+1,(i+1)*DefCoefSz()));
+-      NEWIMAGE::ShadowVolume<float> tmpVol((*df)[i]);
+-      df_field[i]->AsVolume(tmpVol);
++    fnirt_prof::Scope _sas("cf_set_def_params_asvol");
++    NEWMAT::ColumnVector subp[3];
++    for (int i = 0; i < 3; ++i) {
++      subp[i] = p.Rows(i*DefCoefSz()+1, (i+1)*DefCoefSz());
++      df_field[i]->SetCoef(subp[i]);
+     }
++    if (!(df->tsize() == 3 && asvol22::guarded_as_volume_3axis_direct_v22(df_field, subp, df->nsfbegin()))) {
++      NEWIMAGE::volume<float> outv[3];
++      for (int i = 0; i < 3; ++i) {
++        outv[i].reinitialize(RefSz_x(), RefSz_y(), RefSz_z());
++        outv[i].copyproperties(*ssvref);
++      }
++      if (!host18::guarded_as_volume_3axis(df_field, subp, outv)) {
++        if (!direct_hessian::as_volume_3axis(df_field, subp, outv)) {
++          #pragma omp parallel for schedule(static)
++          for (int i = 0; i < 3; ++i) df_field[i]->AsVolume(outv[i]);
++        }
++      }
++      for (int i = 0; i < 3; ++i) (*df)[i] = outv[i];
++    }
+     robj_updated = false;
+     robj_deriv_updated = false;
++    cached_mask_sum_valid = false;
+     if (objmask) {
+       totmask_updated = false;
+       robjmask_updated = false;
+@@ -747,7 +959,7 @@
+   // that the smoothing of the original volume above has effectively done that.
+   NEWIMAGE::volume4D<float>  fakevol;
+   std::vector<int>           fakevec;
+-  raw_general_transform(*svref,IdentityMatrix(4),fakevol,fakevec,fakevec,*ssvref,fakevol);
++  raw_general_transform(*svref,IdentityMatrix(4),fakevol,fakevec,fakevec,*ssvref,fakevol,Utilities::NoOfThreads(fnirt_dark_v23_enabled() ? fnirt_nthr() : 1u));
+ }
+ 
+ void fnirt_CF::subsample_refmask(const std::vector<unsigned int>  nms,
+@@ -771,25 +983,38 @@
+     // downsampling. This will then be thresholded at 0.99 when translating back to char.
+     NEWIMAGE::volume<float> finmask(vref->xsize(),vref->ysize(),vref->zsize());
+     copybasicproperties(*refmask,finmask);
+-    finmask.insert_vec(refmask->vec());
++    if (fnirt_dark_v23_enabled()) {
++      const size_t nv_in = static_cast<size_t>(finmask.nvoxels());
++      float* fp = finmask.nsfbegin();
++      const char* mp = refmask->fbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t idx = 0; idx < nv_in; ++idx) fp[idx] = static_cast<float>(mp[idx]);
++    } else {
++      finmask.insert_vec(refmask->vec());
++    }
+     NEWIMAGE::volume<float> foutmask(ssrefmask->xsize(),ssrefmask->ysize(),ssrefmask->zsize());
+     copybasicproperties(*ssrefmask,foutmask);
+ 
+-    // And now resample. Note that we don't do any integration, but rather assume
+-    // that the smoothing of the original volume above has effectively done that.
+-    // Note also that after this call ssrefmask will be one for all voxels falling
+-    // inside the original volume and zero otherwise.
+     NEWIMAGE::volume4D<float>  fakevol;
+     std::vector<int>           fakevec;
+-    raw_general_transform(finmask,IdentityMatrix(4),fakevol,fakevec,fakevec,foutmask,fakevol,*ssrefmask);
++    raw_general_transform(finmask,IdentityMatrix(4),fakevol,fakevec,fakevec,foutmask,fakevol,*ssrefmask,Utilities::NoOfThreads(fnirt_dark_v23_enabled() ? fnirt_nthr() : 1u));
+ 
+-    // Now combine the resampled mask with the "inside volume" mask;
+-    for (int k=0; k<ssrefmask->zsize(); k++) {
+-      for (int j=0; j<ssrefmask->ysize(); j++) {
+-	for (int i=0; i<ssrefmask->xsize(); i++) {
+-          (*ssrefmask)(i,j,k) = (foutmask(i,j,k) > 0.99) ? (*ssrefmask)(i,j,k) : 0;
+-	}
++    if (fnirt_dark_v23_enabled()) {
++      const size_t nv_out = static_cast<size_t>(ssrefmask->nvoxels());
++      char* sp = ssrefmask->nsfbegin();
++      const float* op = foutmask.fbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t idx = 0; idx < nv_out; ++idx) {
++        if (!(op[idx] > 0.99)) sp[idx] = 0;
+       }
++    } else {
++      for (int k=0; k<ssrefmask->zsize(); k++) {
++        for (int j=0; j<ssrefmask->ysize(); j++) {
++          for (int i=0; i<ssrefmask->xsize(); i++) {
++            (*ssrefmask)(i,j,k) = (foutmask(i,j,k) > 0.99) ? (*ssrefmask)(i,j,k) : 0;
++          }
++        }
++      }
+     }
+   }
+ }
+@@ -798,28 +1023,37 @@
+                                                                        double                                      fwhm,
+                                                                        std::shared_ptr<NEWIMAGE::volume<char> >  mask)
+ {
++  if (!mask && fnirt_dark_v23_enabled()) {
++    return std::make_shared<NEWIMAGE::volume<float> >(smooth(vol, fwhm / sqrt(8.0 * log(2.0))));
++  }
+   std::shared_ptr<NEWIMAGE::volume<float> > tmpvol = std::shared_ptr<NEWIMAGE::volume<float> >(new NEWIMAGE::volume<float>(vol));
+   if (mask) {
+     NEWIMAGE::volume<float> tmpmask = vol;
+     // Copy mask to float representation and set
+     // everything outside mask to zero in image.
+-    for (int k=0; k<tmpvol->zsize(); k++) {
+-      for (int j=0; j<tmpvol->ysize(); j++) {
+-        for (int i=0; i<tmpvol->xsize(); i++) {
+-          (*tmpvol)(i,j,k) = ((*mask)(i,j,k)) ? (*tmpvol)(i,j,k) : 0.0;
+-          tmpmask(i,j,k) = ((*mask)(i,j,k)) ? 1.0 : 0.0;
+-        }
++    {
++      const size_t nv_m = static_cast<size_t>(tmpvol->nvoxels());
++      float* tvp = tmpvol->nsfbegin();
++      float* tmp = tmpmask.nsfbegin();
++      const char* mp = mask->fbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t idx = 0; idx < nv_m; ++idx) {
++        if (mp[idx]) { tmp[idx] = 1.0f; }
++        else { tvp[idx] = 0.0f; tmp[idx] = 0.0f; }
+       }
+     }
+     // Smooth image and mask alike
+     tmpmask = smooth(tmpmask,fwhm/sqrt(8.0*log(2.0)));
+     *tmpvol = smooth(*tmpvol,fwhm/sqrt(8.0*log(2.0)));
+     // Mask and re-normalize
+-    for (int k=0; k<tmpvol->zsize(); k++) {
+-      for (int j=0; j<tmpvol->ysize(); j++) {
+-        for (int i=0; i<tmpvol->xsize(); i++) {
+-          (*tmpvol)(i,j,k) = ((*mask)(i,j,k)) ? (*tmpvol)(i,j,k)/tmpmask(i,j,k) : 0.0;
+-        }
++    {
++      const size_t nv_m = static_cast<size_t>(tmpvol->nvoxels());
++      float* tvp = tmpvol->nsfbegin();
++      const float* tmp = tmpmask.fbegin();
++      const char* mp = mask->fbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t idx = 0; idx < nv_m; ++idx) {
++        tvp[idx] = mp[idx] ? (tvp[idx] / tmp[idx]) : 0.0f;
+       }
+     }
+   }
+@@ -867,6 +1101,7 @@
+ 
+ double SSD_fnirt_CF::cf(const NEWMAT::ColumnVector& p) const
+ {
++  fnirt_prof::Scope _sp("cf_eval");
+   if (p.Nrows() != NPar()) {
+     throw FnirtException("SSD_fnirt_CF::cf: Mismatch between field and parameter vector");
+   }
+@@ -884,15 +1119,35 @@
+ 
+   double ssd = 0.0;
+   int n = 0;
+-  for (unsigned int k=0; k<RefSz_z(); k++) {
+-    for (unsigned int j=0; j<RefSz_y(); j++) {
+-      for (unsigned int i=0; i<RefSz_x(); i++) {
+-        if (mask(i,j,k)) {
+-          n++;
+-          ssd += SQR(obj(i,j,k) - sref(i,j,k));
+-        }
++  {
++    fnirt_prof::Scope _sssd("cf_scaled_ref_ssd");
++    const size_t ntot = size_t(RefSz_x()) * RefSz_y() * RefSz_z();
++    const float* po = obj.fbegin();
++    const float* ps = sref.fbegin();
++    const char* pm = mask.fbegin();
++    size_t idx = 0;
++#if defined(__AVX512BW__)
++    const __m512i vzero64 = _mm512_setzero_si512();
++    for (; idx + 64 <= ntot; idx += 64) {
++      const __m512i vm = _mm512_loadu_si512(reinterpret_cast<const void*>(pm + idx));
++      uint64_t m = static_cast<uint64_t>(_mm512_cmpneq_epi8_mask(vm, vzero64));
++      while (m) {
++        const unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
++        m &= m - 1ULL;
++        const size_t k = idx + bit;
++        ++n;
++        const float d = po[k] - ps[k];
++        ssd += d * d;
+       }
+     }
++#endif
++    for (; idx < ntot; ++idx) {
++      if (pm[idx]) {
++        ++n;
++        const float d = po[idx] - ps[idx];
++        ssd += d * d;
++      }
++    }
+   }
+   ssd /= double(n);                             // Mean SSD
+   SetLatestSSD(ssd);
+@@ -921,12 +1176,21 @@
+   if (Verbose()) cout << "SSD = " << ssd << "\tn = " << n;
+ 
+   double disp_reg = 0.0;
+-  for (int i=0; i<3; i++) {
+-    if (RegularisationModel() == MembraneEnergy) {
+-      disp_reg += Lambda()*DefField(i).MemEnergy()/double(n);  // "Average" membrane energy
++  {
++    fnirt_prof::Scope _sp_be("cf_bend_energy");
++    double be_ax[3] = {0.0, 0.0, 0.0};
++    const auto rmod = RegularisationModel();
++    if (rmod == BendingEnergy && direct_hessian::bend_energy_3axis_v23(DefField(0), DefField(1), DefField(2), be_ax)) {
++      // Computed via full 8-core collapse(2) parallel BendEnergy
++    } else {
++      #pragma omp parallel for schedule(static)
++      for (int i = 0; i < 3; ++i) {
++        if (rmod == MembraneEnergy) be_ax[i] = DefField(i).MemEnergy();
++        else if (rmod == BendingEnergy) be_ax[i] = DefField(i).BendEnergy();
++      }
+     }
+-    else if (RegularisationModel() == BendingEnergy) {
+-      disp_reg += Lambda()*DefField(i).BendEnergy()/double(n);  // "Average" bending energy
++    for (int i = 0; i < 3; ++i) {
++      if (rmod == MembraneEnergy || rmod == BendingEnergy) disp_reg += Lambda() * be_ax[i] / double(n);
+     }
+   }
+   if (Verbose()) cout << "\tDisp reg = " << disp_reg;
+@@ -951,6 +1215,7 @@
+ 
+ NEWMAT::ReturnMatrix SSD_fnirt_CF::grad(const NEWMAT::ColumnVector& p) const
+ {
++  fnirt_prof::Scope _sp("grad_eval");
+   if (p.Nrows() != NPar()) {
+     throw FnirtException("SSD_fnirt_CF::cf: Mismatch between field and parameter vector");
+   }
+@@ -963,35 +1228,62 @@
+   const NEWIMAGE::volume<float>& ref = Ref();
+   const NEWIMAGE::volume<float>& obj = Robj();
+   const NEWIMAGE::volume<char>&  mask = Mask();
+-  unsigned int n = static_cast<unsigned int>(mask.sum());
++  unsigned int n = CachedMaskSum();
+   NEWIMAGE::volume<float>        sref(ref.xsize(),ref.ysize(),ref.zsize());
+   copybasicproperties(ref,sref);
+   ScaledRef(sref);               // Returns intensity-mapped ref in sref
+ 
+-  const NEWIMAGE::volume4D<float>& partial = Deriv();    // Calls either RobjDeriv() or RefDeriv()
+-  for (int v=0; v<3; v++) {
+-    gradient.Rows(v*DefCoefSz()+1,(v+1)*DefCoefSz()) = 2.0 * DefField(v).Jte(partial[v],obj-sref,&mask) / double(n);         // Gradient of mean-SSD
+-
+-    // Add regularisation component
+-    if (RegularisationModel() == MembraneEnergy) {
+-      gradient.Rows(v*DefCoefSz()+1,(v+1)*DefCoefSz()) += Lambda()*DefField(v).MemEnergyGrad() / double(n); // Gradient of "average" membrane energy
++  const NEWIMAGE::volume4D<float>& partial = Deriv();
++  static NEWIMAGE::volume<float> diff_buf;
++  const bool need_scgrad = (ScaleCoefSz() > 0);
++  if (need_scgrad && (diff_buf.xsize() != obj.xsize() || diff_buf.ysize() != obj.ysize() || diff_buf.zsize() != obj.zsize())) {
++    diff_buf.reinitialize(obj.xsize(), obj.ysize(), obj.zsize());
++  }
++  if (need_scgrad) copybasicproperties(obj, diff_buf);
++  NEWMAT::ColumnVector jte_out[3];
++  NEWMAT::ColumnVector scgrad;
++  const double inv_n = double(n);
++  const double lam = Lambda();
++  const auto rmod = RegularisationModel();
++  {
++    fnirt_prof::Scope _sjte("grad_jte_fused");
++    const bool jte_ok = direct_hessian::fused_jte_3axis_stream_v23(
++        DefField(0), partial, obj, &sref, mask, jte_out,
++        need_scgrad ? diff_buf.nsfbegin() : nullptr);
++    if (!jte_ok) {
++      if (diff_buf.xsize() != obj.xsize() || diff_buf.ysize() != obj.ysize() || diff_buf.zsize() != obj.zsize()) {
++        diff_buf.reinitialize(obj.xsize(), obj.ysize(), obj.zsize());
++      }
++      copybasicproperties(obj, diff_buf);
++      diff_buf = obj - sref;
++      NEWIMAGE::volume<float> pvol[3] = {partial[0], partial[1], partial[2]};
++      #pragma omp parallel for schedule(static)
++      for (int v = 0; v < 3; ++v) jte_out[v] = DefField(v).Jte(pvol[v], diff_buf, &mask);
+     }
+-    else if (RegularisationModel() == BendingEnergy) {
+-      gradient.Rows(v*DefCoefSz()+1,(v+1)*DefCoefSz()) += Lambda()*DefField(v).BendEnergyGrad() / double(n); // Gradient of "average" bending energy
+-    }
+-
+-    // Add (optional) point-list/landmarks component
+-    if (MPL()) {
+-      // cout << "Adding bit from point lists. MPLambda = " << MatchingPointsLambda() << endl;
+-      gradient.Rows(v*DefCoefSz()+1,(v+1)*DefCoefSz()) += MatchingPointsLambda() * MPL()->SSD_Gradient(static_cast<unsigned int>(v),DefField(v));
++    NEWMAT::ColumnVector bg_out[3];
++    const bool have_bg = (rmod == BendingEnergy) &&
++                         direct_hessian::bend_grad_3axis_v23(DefField(0), DefField(1), DefField(2), bg_out);
++    const int ntasks = need_scgrad ? 4 : 3;
++    #pragma omp parallel for schedule(static, 1)
++    for (int task = 0; task < ntasks; ++task) {
++      if (task < 3) {
++        const int v = task;
++        NEWMAT::ColumnVector gv = 2.0 * jte_out[v] / inv_n;
++        if (have_bg) gv += lam * bg_out[v] / inv_n;
++        else if (rmod == MembraneEnergy) gv += lam * DefField(v).MemEnergyGrad() / inv_n;
++        else if (rmod == BendingEnergy) gv += lam * DefField(v).BendEnergyGrad() / inv_n;
++        if (MPL()) gv += MatchingPointsLambda() * MPL()->SSD_Gradient(static_cast<unsigned int>(v), DefField(v));
++        jte_out[v] = gv;
++      } else {
++        scgrad = IMap()->Gradient(ref, diff_buf, &mask);
++      }
+     }
+   }
++  for (int v = 0; v < 3; ++v) gradient.Rows(v*DefCoefSz()+1, (v+1)*DefCoefSz()) = jte_out[v];
++  if (need_scgrad) {
++    gradient.Rows(3*DefCoefSz()+1,3*DefCoefSz()+ScaleCoefSz()) = (2.0/double(n)) * scgrad;
++  }
+ 
+-  // Bottom-part of gradient is derivative w.r.t. scaling parameters
+-
+-  NEWMAT::ColumnVector scgrad = IMap()->Gradient(ref,obj-sref,&mask);
+-  gradient.Rows(3*DefCoefSz()+1,3*DefCoefSz()+ScaleCoefSz()) = (2.0/double(n)) * scgrad;
+-
+   if (Debug()) {
+     SetIter(Iter()+1);
+     if (Debug() > 1) {
+@@ -1045,11 +1337,143 @@
+   const NEWIMAGE::volume<float>& ref = Ref();
+   const NEWIMAGE::volume4D<float>& partial = Deriv();    // Calls RobjDeriv or RefDeriv
+   const NEWIMAGE::volume<char>& mask = Mask();
+-  unsigned int n = static_cast<unsigned int>(mask.sum());
++  unsigned int n = CachedMaskSum();
+ 
+-  //
+-  //Start building H
+-  //
++  fnirt_prof::Scope _sp_hess("hess_total");
++  const char* direct_mode = std::getenv("FNIRT_DIRECT_SELL");
++  if (direct_mode && std::strcmp(direct_mode, "1") == 0 && !MPL() &&
++      HessianPrecision() == MISCMATHS::BFMatrixDoublePrecision && !UsingRefDeriv()) {
++    const auto cur_rmod = RegularisationModel();
++    const auto* sp0_reg = dynamic_cast<const BASISFIELD::splinefield*>(&DefField(0));
++    const char* oct_env = std::getenv("FNIRT_OCTANT_SOA");
++    const bool want_oct = !(oct_env && std::strcmp(oct_env, "0") == 0);
++    const bool want_oct_v23 = direct_hessian::octant_v23_enabled();
++    const bool want_jtj_v23 = direct_hessian::jtj_s16_v23_enabled();
++    const unsigned min_oct_cx = want_oct_v23 ? 4u : 8u;
++    const bool use_octant = want_oct && (cur_rmod == BendingEnergy || cur_rmod == MembraneEnergy) &&
++                            sp0_reg && sp0_reg->Order() == 3 && sp0_reg->NDim() == 3 &&
++                            sp0_reg->CoefSz_x() >= min_oct_cx &&
++                            direct_hessian::shared_toeplitz_lut().ensure(*sp0_reg, cur_rmod == BendingEnergy);
++    const char* oct_v22_env = std::getenv("FNIRT_OCTANT_V22");
++    const bool want_oct_v22 = (!want_oct_v23) && (oct_v22_env && std::strcmp(oct_v22_env, "1") == 0);
++    const char* jtj_v22_env = std::getenv("FNIRT_JTJ_V22");
++    const bool want_jtj_v22 = (!want_jtj_v23) && (jtj_v22_env && std::strcmp(jtj_v22_env, "1") == 0);
++
++    auto _tc0 = std::chrono::steady_clock::now();
++    auto imapH = IMap()->Hessian(ref, &mask, HessianPrecision());
++    imapH->MulMeByScalar(2.0 / double(n));
++    std::shared_ptr<MISCMATHS::BFMatrix> cross_arr[3];
++    if (imapH->Ncols() == 1 && !IMap()->Fixed()) {
++      NEWMAT::ColumnVector cjte[3];
++      if (direct_hessian::fused_jte_3axis_stream_v23(DefField(0), partial, ref, nullptr, mask, cjte, nullptr)) {
++        for (int a = 0; a < 3; ++a) {
++          NEWMAT::ColumnVector neg_v = -cjte[a];
++          cross_arr[a] = std::make_shared<MISCMATHS::FullBFMatrix>(neg_v);
++          cross_arr[a]->MulMeByScalar(2.0 / double(n));
++        }
++      }
++    }
++    if (!cross_arr[0]) {
++      NEWIMAGE::volume<float> pvol[3] = {partial[0], partial[1], partial[2]};
++      #pragma omp parallel for schedule(static)
++      for (int a = 0; a < 3; ++a) {
++        cross_arr[a] = IMap()->CrossHessian(DefField(a), pvol[a], ref, &mask, HessianPrecision());
++        cross_arr[a]->MulMeByScalar(2.0 / double(n));
++      }
++    }
++    auto _tc1 = std::chrono::steady_clock::now();
++    fnirt_prof::store()["hess_cross_fused"].s += std::chrono::duration<double>(_tc1 - _tc0).count();
++    fnirt_prof::store()["hess_cross_fused"].calls += 1;
++
++    if (use_octant && want_oct_v23 && want_jtj_v23 && sp0_reg->CoefSz_x() >= 8u) {
++      auto _td0 = std::chrono::steady_clock::now();
++      double jtj_sec = 0.0;
++      auto sym23 = direct_hessian::build_octant_soa_v23_direct(
++          DefField(0), partial, mask, HessianPrecision(),
++          direct_hessian::shared_toeplitz_lut(), 2.0 / double(n), Lambda() / double(n),
++          std::array<const MISCMATHS::BFMatrix*, 3>{cross_arr[0].get(), cross_arr[1].get(), cross_arr[2].get()},
++          *imapH, &jtj_sec);
++      if (sym23) {
++        auto _td1 = std::chrono::steady_clock::now();
++        const double tot_s = std::chrono::duration<double>(_td1 - _td0).count();
++        const double pack_s = std::max(0.0, tot_s - jtj_sec);
++        const uint64_t act_b = sym23->active_bytes_, reg_b = sym23->reg_bytes_;
++        fnirt_prof::store()["hess_jtj"].s += jtj_sec;
++        fnirt_prof::store()["hess_jtj"].calls += 1;
++        fnirt_prof::store()["hess_symblock_pack"].s += pack_s;
++        fnirt_prof::store()["hess_symblock_pack"].calls += 1;
++        fnirt_prof::store()["octant_soa_hits"].calls += 1;
++        fnirt_prof::store()["octant_soa_mb"].s += double(act_b + reg_b) / (1024.0 * 1024.0);
++        fnirt_prof::store()["math_symblock_active_mb"].s = std::max(
++            fnirt_prof::store()["math_symblock_active_mb"].s, double(act_b) / (1024.0 * 1024.0));
++        fnirt_prof::store()["math_symblock_active_mb"].calls += 1;
++        fnirt_prof::store()["math_symblock_reg_mb"].s = std::max(
++            fnirt_prof::store()["math_symblock_reg_mb"].s, double(reg_b) / (1024.0 * 1024.0));
++        fnirt_prof::store()["math_symblock_reg_mb"].calls += 1;
++        fnirt_prof::store()["math_symblock_mode_half"].s = 0.0;
++        fnirt_prof::store()["math_symblock_mode_half"].calls += 1;
++        return sym23;
++      }
++    }
++
++    auto _t0 = std::chrono::steady_clock::now();
++    const auto& raw = direct_hessian::assemble_parallel_upper_v21(DefField(0), partial, mask, HessianPrecision(), use_octant);
++    auto _t1 = std::chrono::steady_clock::now();
++    fnirt_prof::store()["hess_jtj"].s += std::chrono::duration<double>(_t1 - _t0).count();
++    fnirt_prof::store()["hess_jtj"].calls += 1;
++
++    static unsigned cached_reg_cols = 0;
++    static int cached_reg_model = -1;
++    static std::array<unsigned, 9> cached_reg_geom = {0,0,0,0,0,0,0,0,0};
++    static std::array<double, 3> cached_reg_vxs = {0.0, 0.0, 0.0};
++    static std::shared_ptr<const direct_hessian::CachedReg> cached_reg;
++    std::array<unsigned, 9> cur_geom = sp0_reg
++        ? std::array<unsigned, 9>{sp0_reg->FieldSz_x(), sp0_reg->FieldSz_y(), sp0_reg->FieldSz_z(),
++                                  sp0_reg->CoefSz_x(), sp0_reg->CoefSz_y(), sp0_reg->CoefSz_z(),
++                                  sp0_reg->Ksp_x(), sp0_reg->Ksp_y(), sp0_reg->Ksp_z()}
++        : std::array<unsigned, 9>{0,0,0,0,0,0,0,0,0};
++    std::array<double, 3> cur_vxs = sp0_reg
++        ? std::array<double, 3>{sp0_reg->Vxs_x(), sp0_reg->Vxs_y(), sp0_reg->Vxs_z()}
++        : std::array<double, 3>{0.0, 0.0, 0.0};
++    if (!use_octant && (!cached_reg || cached_reg_cols != DefCoefSz() || cached_reg_model != int(cur_rmod) ||
++        cached_reg_geom != cur_geom || cached_reg_vxs != cur_vxs)) {
++      std::shared_ptr<const direct_hessian::CachedReg> direct_r;
++      if (cur_rmod == BendingEnergy || cur_rmod == MembraneEnergy) {
++        direct_r = host18::build_cached_reg_direct(DefField(0), cur_rmod == BendingEnergy);
++      }
++      if (direct_r) {
++        cached_reg = direct_r;
++      } else {
++        if (reg) reg->Clear();
++        const_cast<BASISFIELD::basisfield&>(DefField(0)).SetNthreads(fnirt_nthr());
++        if (cur_rmod == MembraneEnergy) reg = DefField(0).MemEnergyHess(HessianPrecision());
++        else if (cur_rmod == BendingEnergy) reg = DefField(0).BendEnergyHess(HessianPrecision());
++        auto next_reg = std::make_shared<direct_hessian::CachedReg>();
++        next_reg->init(*reg);
++        cached_reg = next_reg;
++      }
++      cached_reg_cols = DefCoefSz();
++      cached_reg_model = int(cur_rmod);
++      cached_reg_geom = cur_geom;
++      cached_reg_vxs = cur_vxs;
++    }
++
++    if (use_octant && want_oct_v23 && direct_hessian::fp_env_rn_clean_v23()) {
++      auto _tp0 = std::chrono::steady_clock::now();
++      auto sym = std::make_shared<direct_hessian::SymBlockOctantSoAV23BFMatrix>(
++          raw, direct_hessian::shared_toeplitz_lut(), 2.0 / double(n), Lambda() / double(n),
++          std::array<const MISCMATHS::BFMatrix*, 3>{cross_arr[0].get(), cross_arr[1].get(), cross_arr[2].get()},
++          *imapH);
++      const uint64_t act_b = sym->active_bytes_, reg_b = sym->reg_bytes_;
++      auto _t2 = std::chrono::steady_clock::now();
++      fnirt_prof::store()["hess_symblock_pack"].s += std::chrono::duration<double>(_t2 - _tp0).count();
++      fnirt_prof::store()["hess_symblock_pack"].calls += 1;
++      fnirt_prof::store()["octant_soa_hits"].calls += 1;
++      fnirt_prof::store()["octant_soa_mb"].s += double(act_b + reg_b) / (1024.0 * 1024.0);
++      return sym;
++    }
++  }
++  auto _t_jtj0 = std::chrono::steady_clock::now();
+   // Diagonal blocks
+   std::shared_ptr<MISCMATHS::BFMatrix> dxTdx = DefField(0).JtJ(partial[0],&mask,HessianPrecision());
+   std::shared_ptr<MISCMATHS::BFMatrix> dyTdy = DefField(0).JtJ(partial[1],&mask,HessianPrecision());
+--- a/fnirtfns.cpp
++++ b/fnirtfns.cpp
+@@ -69,8 +69,14 @@
+     University, to negotiate a licence. Contact details are:
+     fsl@innovation.ox.ac.uk quoting Reference Project 9564, FSL.*/
+ 
+-#include <cstdlib>
++#include <cfenv>
+ #include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#if defined(__AVX512F__) || defined(__SSE__) || defined(__x86_64__)
++#include <immintrin.h>
++#endif
+ #include <iostream>
+ #include <iomanip>
+ #include <fstream>
+@@ -1100,25 +1106,61 @@
+ 
+ double spmlike_mean(NEWIMAGE::volume<float>&  ima)
+ {
++  // D3: 64B AVX-512 zero-skip spmlike_mean (@spmlike_mean_64b_zero_skip_exact [live])
++  static const bool dark_on = []() {
++    const char* e = std::getenv("FNIRT_DARK_V23");
++    return !(e && std::strcmp(e, "0") == 0);
++  }();
++  const size_t nv = size_t(ima.xsize()) * ima.ysize() * ima.zsize();
++  const float* p = ima.fbegin();
+   double mean = 0.0;
+-  // First pass to get mean of all voxels
+-  for (int k=0; k<ima.zsize(); k++) {
+-    for (int j=0; j<ima.ysize(); j++) {
+-      for (int i=0; i<ima.xsize(); i++) mean += ima(i,j,k);
++  bool rn_clean = dark_on && (std::fegetround() == FE_TONEAREST);
++#if defined(__SSE__) || defined(__x86_64__)
++  if (rn_clean && (_mm_getcsr() & 0xe040u) != 0u) rn_clean = false;
++#endif
++
++  size_t idx = 0;
++#if defined(__AVX512F__)
++  if (rn_clean) {
++    for (; idx + 16 <= nv; idx += 16) {
++      const __m512i vi = _mm512_loadu_si512(reinterpret_cast<const void*>(p + idx));
++      uint32_t m = static_cast<uint32_t>(_mm512_test_epi32_mask(vi, vi));
++      while (m) {
++        const unsigned bit = static_cast<unsigned>(__builtin_ctz(m));
++        m &= m - 1u;
++        mean += p[idx + bit];
++      }
+     }
+   }
++#endif
++  for (; idx < nv; ++idx) mean += p[idx];
+   mean /= (ima.xsize()*ima.ysize()*ima.zsize());
+   double thres = 0.125*mean;  // 1/8
+   mean = 0.0;
+-  // Now take the mean of all voxels > 1/8 * mean
+   int n = 0;
+-  for (int k=0; k<ima.zsize(); k++) {
+-    for (int j=0; j<ima.ysize(); j++) {
+-      for (int i=0; i<ima.xsize(); i++) {
+-        if (ima(i,j,k) > thres) {mean += ima(i,j,k); n++;}
++  idx = 0;
++#if defined(__AVX512F__)
++  if (rn_clean && thres >= 0.0) {
++    const __m512d vthr = _mm512_set1_pd(thres);
++    for (; idx + 16 <= nv; idx += 16) {
++      const __m512 vf = _mm512_loadu_ps(p + idx);
++      const __m512i vi = _mm512_castps_si512(vf);
++      if (_mm512_test_epi32_mask(vi, vi) == 0) continue;
++      const __mmask8 m0 = _mm512_cmp_pd_mask(_mm512_cvtps_pd(_mm512_castps512_ps256(vf)), vthr, _CMP_GT_OQ);
++      const __mmask8 m1 = _mm512_cmp_pd_mask(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vf, 1)), vthr, _CMP_GT_OQ);
++      uint32_t m = static_cast<uint32_t>(m0) | (static_cast<uint32_t>(m1) << 8);
++      while (m) {
++        const unsigned bit = static_cast<unsigned>(__builtin_ctz(m));
++        m &= m - 1u;
++        mean += p[idx + bit];
++        ++n;
+       }
+     }
+   }
++#endif
++  for (; idx < nv; ++idx) {
++    if (p[idx] > thres) { mean += p[idx]; ++n; }
++  }
+   mean /= n;
+ 
+   return(mean);
+--- a/intensity_mappers.cpp
++++ b/intensity_mappers.cpp
+@@ -68,8 +68,14 @@
+     University, to negotiate a licence. Contact details are:
+     fsl@innovation.ox.ac.uk quoting Reference Project 9564, FSL.*/
+ 
++#include <cstdint>
+ #include <cstdlib>
++#include <cstring>
+ #include <iostream>
++#include <type_traits>
++#if defined(__AVX512F__) || defined(__AVX512BW__)
++#include <immintrin.h>
++#endif
+ #include <string>
+ #include <vector>
+ #include <time.h>
+@@ -82,6 +88,9 @@
+ #include "basisfield/dctfield.h"
+ #include "fnirtfns.h"
+ #include "intensity_mappers.h"
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ using namespace std;
+ using namespace NEWMAT;
+@@ -232,12 +241,13 @@
+     ovol = ivol;
+   }
+   else if (_mt == GLOBAL_LINEAR) {
+-    for (int k=0; k<ivol.zsize(); k++) {
+-      for (int j=0; j<ivol.ysize(); j++) {
+-	for (int i=0; i<ivol.xsize(); i++) {
+-          ovol(i,j,k) = _sfac[0] * ivol(i,j,k);
+-	}
+-      }
++    const size_t nv = size_t(ivol.xsize()) * ivol.ysize() * ivol.zsize();
++    const float* ip = ivol.fbegin();
++    float* op = ovol.nsfbegin();
++    const double sf = _sfac[0];
++    #pragma omp parallel for schedule(static)
++    for (size_t idx = 0; idx < nv; ++idx) {
++      op[idx] = static_cast<float>(sf * double(ip[idx]));
+     }
+   }
+   else if (_mt == GLOBAL_NON_LINEAR || _mt == LOCAL_BIAS_WITH_GLOBAL_NON_LINEAR) {
+@@ -423,7 +433,39 @@
+   }                         // Intentional empty statement
+   else if (_mt == GLOBAL_LINEAR) {
+     grad.ReSize(1);
+-    grad(1) = - dotproduct(ref,diff,mask);
++    static const bool dark_on = []() {
++      const char* e = std::getenv("FNIRT_DARK_V23");
++      return !(e && std::strcmp(e, "0") == 0);
++    }();
++    if (dark_on && mask && samesize(ref, diff) && samesize(ref, *mask)) {
++      const size_t nv = static_cast<size_t>(ref.nvoxels());
++      const float* p1 = ref.fbegin();
++      const float* p2 = diff.fbegin();
++      const char* pm = mask->fbegin();
++      double rval = 0.0;
++      size_t idx = 0;
++#if defined(__AVX512BW__)
++      if constexpr (std::is_signed_v<char>) {
++        const __m512i vzero64 = _mm512_setzero_si512();
++        for (; idx + 64 <= nv; idx += 64) {
++          const __m512i vm = _mm512_loadu_si512(reinterpret_cast<const void*>(pm + idx));
++          uint64_t m = static_cast<uint64_t>(_mm512_cmpgt_epi8_mask(vm, vzero64));
++          while (m) {
++            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
++            m &= m - 1ULL;
++            const size_t k = idx + bit;
++            rval += static_cast<double>(p1[k] * p2[k]);
++          }
++        }
++      }
++#endif
++      for (; idx < nv; ++idx) {
++        if (pm[idx] > 0.5) rval += static_cast<double>(p1[idx] * p2[idx]);
++      }
++      grad(1) = -rval;
++    } else {
++      grad(1) = - dotproduct(ref,diff,mask);
++    }
+   }
+   else if (_mt == GLOBAL_NON_LINEAR) {
+     grad.ReSize(_sfac.size());
+@@ -509,7 +551,37 @@
+     hess = std::shared_ptr<MISCMATHS::BFMatrix>(new MISCMATHS::FullBFMatrix(0,0));  // Empty matrix
+   }
+   else if (_mt == GLOBAL_LINEAR) {
+-    double tmp = dotproduct(ref,ref,mask);
++    static const bool dark_on = []() {
++      const char* e = std::getenv("FNIRT_DARK_V23");
++      return !(e && std::strcmp(e, "0") == 0);
++    }();
++    double tmp = 0.0;
++    if (dark_on && mask && samesize(ref, *mask)) {
++      const size_t nv = static_cast<size_t>(ref.nvoxels());
++      const float* p1 = ref.fbegin();
++      const char* pm = mask->fbegin();
++      size_t idx = 0;
++#if defined(__AVX512BW__)
++      if constexpr (std::is_signed_v<char>) {
++        const __m512i vzero64 = _mm512_setzero_si512();
++        for (; idx + 64 <= nv; idx += 64) {
++          const __m512i vm = _mm512_loadu_si512(reinterpret_cast<const void*>(pm + idx));
++          uint64_t m = static_cast<uint64_t>(_mm512_cmpgt_epi8_mask(vm, vzero64));
++          while (m) {
++            const unsigned bit = static_cast<unsigned>(__builtin_ctzll(m));
++            m &= m - 1ULL;
++            const size_t k = idx + bit;
++            tmp += static_cast<double>(p1[k] * p1[k]);
++          }
++        }
++      }
++#endif
++      for (; idx < nv; ++idx) {
++        if (pm[idx] > 0.5) tmp += static_cast<double>(p1[idx] * p1[idx]);
++      }
++    } else {
++      tmp = dotproduct(ref,ref,mask);
++    }
+     hess = std::shared_ptr<MISCMATHS::BFMatrix>(new MISCMATHS::FullBFMatrix(1,1));
+     hess->Set(1,1,tmp);
+   }

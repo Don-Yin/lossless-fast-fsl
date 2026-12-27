@@ -1,0 +1,1659 @@
+--- a/flirt.cc
++++ b/flirt.cc
+@@ -94,7 +94,170 @@
+ using namespace NEWMAT;
+ using namespace MISCMATHS;
+ using namespace NEWIMAGE;
++#include <map>
++#include <memory>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
++#include "flirt_v23_math.hpp"
++extern "C" void flirt_v5_prewarm_cell_nz(const NEWIMAGE::volume<float>* vtest);
++extern "C" void flirt_v5_invalidate_cell_nz();
++namespace NEWIMAGE {
++float p_corr_ratio_smoothed(const volume<float>&, const volume<float>&, int*, const NEWMAT::Matrix&, const int, const float);
++}
++static inline NEWIMAGE::Costfn* cur_impair() { return globaloptions::get().impair; }
++static thread_local bool tl_par_active = false;
++static thread_local NEWMAT::ColumnVector tl_refparams;
++static thread_local int tl_no_params = 12;
++static int g_active_impair_bins = 256;
++static const NEWIMAGE::Costfn* g_tl_src_impair = nullptr;
++static int g_tl_src_bins = -1;
++static std::vector<int> g_shared_bindex;
++static inline NEWMAT::ColumnVector& cur_refparams() {
++  return tl_par_active ? tl_refparams : globaloptions::get().refparams;
++}
++static inline int& cur_no_params() {
++  return tl_par_active ? tl_no_params : globaloptions::get().no_params;
++}
++namespace NEWIMAGE {
++  extern template volume<float> convolve_separable<float>(const volume<float>&, const NEWMAT::ColumnVector&, const NEWMAT::ColumnVector&, const NEWMAT::ColumnVector&);
++  extern template volume<float> convolve<float, double>(const volume<float>&, const volume<double>&);
++}
++extern "C" void flirt_v21_set_inner_threads(int n);
++extern "C" void flirt_v21_bump_bin_epoch();
++extern "C" uint64_t flirt_v21_get_bin_epoch();
+ 
++// Zero-copy FastCorrRatioState bypassing stock `new Costfn(...)` (eliminates wmseg copy, 10k plnp logs,
++// duplicate bindex builds, and 28.9 MB testvol copies while preserving exact stock Costfn semantics!).
++struct FastCorrRatioState {
++  bool active = false;
++  const NEWIMAGE::volume<float>* refp = nullptr;
++  const NEWIMAGE::volume<float>* testp = nullptr;
++  int no_bins = 256;
++  float smoothsize = 1.0f;
++  float fuzzyfrac = 0.5f;
++  NEWMAT::ColumnVector testCog;
++  std::vector<int> bindex;
++  void reset() {
++    active = false;
++    refp = nullptr;
++    testp = nullptr;
++  }
++};
++static FastCorrRatioState g_fast_cr;
++
++static inline bool can_use_fast_cr() {
++  static const bool enabled = []() {
++    const char* e = std::getenv("FLIRT_V22_FAST_CR");
++    return !(e && e[0] == '0');
++  }();
++  if (!enabled) return false;
++  const auto& opt = globaloptions::get();
++  return !opt.useweights && opt.currentcostfn == NEWIMAGE::CorrRatio &&
++         opt.pe_dir == 0 && !opt.debug && opt.verbose < 3;
++}
++
++static inline void build_bindex_omp(const NEWIMAGE::volume<float>& rv, int nb, std::vector<int>& out) {
++  const int64_t nv = rv.nvoxels();
++  out.resize(static_cast<size_t>(nv));
++  float refmin = 0.0f, refmax = 0.0f;
++  if (!flirt22::fast_finite_minmax(rv.fbegin(), static_cast<size_t>(nv), refmin, refmax)) {
++    refmin = rv.min();
++    refmax = rv.max();
++  }
++  if (refmax - refmin == 0.0f) refmax += 1.0f;
++  const float bin_a1 = static_cast<float>(nb) / (refmax - refmin);
++  const float bin_a0 = -refmin * static_cast<float>(nb) / (refmax - refmin);
++  const float* rp = rv.fbegin();
++  int* bp = out.data();
++  // Branch OUTSIDE #pragma omp parallel so libgomp thr->ts.level stays 0!
++  if (nv >= 16384) {
++    #pragma omp parallel for schedule(static)
++    for (int64_t i = 0; i < nv; ++i) {
++      int b = static_cast<int>(rp[i] * bin_a1 + bin_a0);
++      if (b >= nb) b = nb - 1;
++      if (b < 0) b = 0;
++      bp[i] = b;
++    }
++  } else {
++    for (int64_t i = 0; i < nv; ++i) {
++      int b = static_cast<int>(rp[i] * bin_a1 + bin_a0);
++      if (b >= nb) b = nb - 1;
++      if (b < 0) b = 0;
++      bp[i] = b;
++    }
++  }
++}
++
++static inline const NEWIMAGE::volume<float>& cur_refvol() {
++  return g_fast_cr.active ? *g_fast_cr.refp : globaloptions::get().impair->refvol;
++}
++static inline const NEWIMAGE::volume<float>& cur_testvol() {
++  return g_fast_cr.active ? *g_fast_cr.testp : globaloptions::get().impair->testvol;
++}
++static inline const NEWMAT::ColumnVector& cur_testcog() {
++  return g_fast_cr.active ? g_fast_cr.testCog : globaloptions::get().impair->testCog;
++}
++
++int setup_costfn(NEWIMAGE::Costfn* imagepair, NEWIMAGE::costfns curcostfn, int no_bins, float smoothsize, float fuzzyfrac);
++
++static inline void materialize_impair() {
++  if (!g_fast_cr.active) return;
++  const auto* rp = g_fast_cr.refp;
++  const auto* tp = g_fast_cr.testp;
++  const int nb = g_fast_cr.no_bins;
++  const float sm = g_fast_cr.smoothsize;
++  const float fz = g_fast_cr.fuzzyfrac;
++  const NEWMAT::ColumnVector saved_cog = g_fast_cr.testCog;
++  g_fast_cr.reset();
++  if (globaloptions::get().impair) delete globaloptions::get().impair;
++  auto* imp = new NEWIMAGE::Costfn(*rp, *tp);
++  imp->testCog = saved_cog;
++  globaloptions::get().impair = imp;
++  setup_costfn(imp, globaloptions::get().currentcostfn, nb, sm, fz);
++}
++
++static inline int flirt_max_thr() {
++#ifdef _OPENMP
++  return std::max(1, omp_get_max_threads());
++#else
++  return 1;
++#endif
++}
++static inline bool flirt_can_outer_par(size_t ntasks) {
++  if (ntasks < 2 || flirt_max_thr() <= 1) return false;
++  if (globaloptions::get().useweights || globaloptions::get().pe_dir != 0) return false;
++  if (globaloptions::get().currentcostfn != NEWIMAGE::CorrRatio) return false;
++  if (g_fast_cr.active) {
++    if (!std::isfinite(g_fast_cr.smoothsize) || g_fast_cr.smoothsize <= 0.0f) return false;
++  } else {
++    if (!globaloptions::get().impair ||
++        !std::isfinite(globaloptions::get().impair->smoothsize) ||
++        globaloptions::get().impair->smoothsize <= 0.0f) return false;
++  }
++  const auto& rv = cur_refvol();
++  const int64_t nvref = int64_t(rv.xsize()) * rv.ysize() * rv.zsize();
++  if (nvref >= 250000 && ntasks < 4) return false;
++  return true;
++}
++static inline void prepare_par_costfn() {
++  if (g_fast_cr.active) {
++    flirt_v5_prewarm_cell_nz(g_fast_cr.testp);
++    return;
++  }
++  auto* imp = globaloptions::get().impair;
++  if (!imp) return;
++  imp->set_costfn(globaloptions::get().currentcostfn);
++  flirt_v5_prewarm_cell_nz(&imp->testvol);
++  const int nb = g_active_impair_bins;
++  if (g_tl_src_impair != imp || g_tl_src_bins != nb) {
++    build_bindex_omp(imp->refvol, nb, g_shared_bindex);
++    g_tl_src_impair = imp;
++    g_tl_src_bins = nb;
++    flirt_v21_bump_bin_epoch();
++  }
++}
++
+ // Put current version number here:
+ const string version = "6.0";
+ 
+@@ -170,8 +333,10 @@
+ 
+ int FLIRT_read_volume(volume<float>& target, const string& filename)
+ {
+-  // make voxels bigger if basescale is smaller than 1.0 (and vice versa)
+-  int retval = read_volume(target,filename);  // as radiological
++  int retval = 0;
++  if (!flirt23::fast_read_volume_f32_shm(target, filename, nullptr)) {
++    retval = read_volume(target, filename);  // as radiological
++  }
+   // if basescale != 1.0
+   if (fabs(globaloptions::get().basescale - 1.0)>1e-5) {
+     target.setxdim(target.xdim() / globaloptions::get().basescale);
+@@ -210,7 +375,7 @@
+ 
+ int vector2affine(const ColumnVector& params, int n, Matrix& aff)
+ {
+-  return vector2affine(params,n,globaloptions::get().impair->testCog,aff);
++  return vector2affine(params,n,cur_testcog(),aff);
+ }
+ 
+ int vector2affine(const float params[], int n, Matrix& aff)
+@@ -243,7 +408,7 @@
+ 
+ int affmat2vector(const Matrix& aff, int n, ColumnVector& params)
+ {
+-  return affmat2vector(aff,n,globaloptions::get().impair->testCog,params);
++  return affmat2vector(aff,n,cur_testcog(),params);
+ }
+ 
+ 
+@@ -298,6 +463,10 @@
+ }
+ 
+ int setcostfntype(costfns ctype) {
++  if (g_fast_cr.active) {
++    if (ctype == NEWIMAGE::CorrRatio) return 0;
++    materialize_impair();
++  }
+   if (globaloptions::get().impair) {  // only do this if impair is set
+     return setcostfntype(globaloptions::get().impair, ctype);
+   }
+@@ -312,6 +481,12 @@
+ 
+ int setup_costfn(Costfn* imagepair, costfns curcostfn, int no_bins, float smoothsize, float fuzzyfrac)
+ {
++  g_fast_cr.reset();
++  g_active_impair_bins = no_bins;
++  flirt_v21_bump_bin_epoch();
++  g_tl_src_impair = nullptr;
++  flirt_v5_invalidate_cell_nz();
++  if (imagepair) flirt_v5_prewarm_cell_nz(&imagepair->testvol);
+   setcostfntype(imagepair,curcostfn);
+   imagepair->set_no_bins(no_bins);
+   imagepair->smoothsize = smoothsize;
+@@ -322,47 +497,47 @@
+ 
+ float costfn(const Matrix& uninitaffmat, const ColumnVector& nonlin_params)
+ {
+-  Tracer tr("costfn");
+-  Matrix affmat = uninitaffmat * globaloptions::get().initmat;  // apply initial matrix
+-  setcostfntype(globaloptions::get().currentcostfn);
+-  float retval = 0.0;
+-  retval = globaloptions::get().impair->cost(affmat,nonlin_params);
+-  return retval;
++  Matrix affmat = uninitaffmat * globaloptions::get().initmat;
++  if (!tl_par_active) setcostfntype(globaloptions::get().currentcostfn);
++  return globaloptions::get().impair->cost(affmat, nonlin_params);
+ }
+ 
+ 
+ float costfn(const Matrix& uninitaffmat)
+ {
+-  Tracer tr("costfn");
+-  float retval = 0.0;
+   if ((globaloptions::get().currentcostfn==BBR) && (globaloptions::get().pe_dir!=0)) {
+-    // call the non-linear version of costfn, which will apply the initmat there
+-    retval = costfn(uninitaffmat,default_nonlin_params());
+-  } else {
+-    Matrix affmat = uninitaffmat * globaloptions::get().initmat;  // apply initial matrix
+-    setcostfntype(globaloptions::get().currentcostfn);
+-    retval = globaloptions::get().impair->cost(affmat);
++    return costfn(uninitaffmat, default_nonlin_params());
+   }
+-  return retval;
++  Matrix affmat = uninitaffmat * globaloptions::get().initmat;
++  if (g_fast_cr.active && globaloptions::get().currentcostfn == NEWIMAGE::CorrRatio && g_fast_cr.smoothsize > 0.0f) {
++    return static_cast<float>(1.0 - double(NEWIMAGE::p_corr_ratio_smoothed(
++        *g_fast_cr.refp, *g_fast_cr.testp, g_fast_cr.bindex.data(), affmat, g_fast_cr.no_bins, g_fast_cr.smoothsize)));
++  }
++  if (tl_par_active) {
++    auto* imp = globaloptions::get().impair;
++    return static_cast<float>(1.0 - double(NEWIMAGE::p_corr_ratio_smoothed(imp->refvol, imp->testvol, g_shared_bindex.data(), affmat, g_active_impair_bins, imp->smoothsize)));
++  }
++  if (g_fast_cr.active) materialize_impair();
++  setcostfntype(globaloptions::get().currentcostfn);
++  return globaloptions::get().impair->cost(affmat);
+ }
+ 
+ 
+ float costfn(const ColumnVector& params)
+ {
+-  Tracer tr("costfn");
+   Matrix affmat(4,4);
+-  vector2affine(params,globaloptions::get().no_params,affmat);
++  vector2affine(params,cur_no_params(),affmat);
+   float retval;
+   int pe_dir=globaloptions::get().pe_dir;
+-  if ((globaloptions::get().impair->get_costfn()==BBR) && (pe_dir!=0)) {
++  if (!g_fast_cr.active && cur_impair() && (cur_impair()->get_costfn()==BBR) && (pe_dir!=0)) {
+     retval = costfn(affmat,default_nonlin_params());
+   } else {
+     retval = costfn(affmat);
+   }
+-  if (globaloptions::get().verbose>=5) {
++  if (!tl_par_active && globaloptions::get().verbose>=5) {
+     cout << globaloptions::get().impair->count() << " : ";
+     cout << retval << " :: ";
+-    for (int i=1; i<=globaloptions::get().no_params; i++)
++    for (int i=1; i<=cur_no_params(); i++)
+       { cout << params(i) << " "; }
+     cout << endl;
+   }
+@@ -465,7 +640,7 @@
+ 
+ float estimate_scaling() {
+   Tracer tr("estimate_scaling");
+-  return estimate_scaling(globaloptions::get().impair->refvol);
++  return estimate_scaling(cur_refvol());
+ }
+ 
+ void set_param_tols(ColumnVector &param_tol, int no_params)
+@@ -513,9 +688,36 @@
+   float ptol[13];
+   for (int i=1; i<=no_params; i++) { ptol[i] = param_tol(i); }
+ 
+-  *fans = MISCMATHS::optimise(params,no_params,param_tol,costfunc,no_its,itmax,
+-			      globaloptions::get().boundguess,
+-			      globaloptions::get().optimisationtype);
++  static const bool use_spec_opt = []() {
++    const char* e = std::getenv("FLIRT_SPEC_OPT");
++    return (e && e[0] == '1');
++  }();
++  if (use_spec_opt && !tl_par_active &&
++      costfunc == static_cast<float (*)(const ColumnVector&)>(costfn) &&
++      g_fast_cr.active &&
++      globaloptions::get().currentcostfn == NEWIMAGE::CorrRatio &&
++      std::isfinite(g_fast_cr.smoothsize) && g_fast_cr.smoothsize > 0.0f &&
++      flirt_max_thr() >= 3) {
++    const int saved_np = cur_no_params();
++    const ColumnVector saved_rp = cur_refparams();
++    auto par_eval = [&](const ColumnVector cands[4], float vals[4], int nc) {
++      #pragma omp parallel for schedule(static, 1) num_threads(nc)
++      for (int k = 0; k < nc; ++k) {
++        tl_par_active = true;
++        cur_no_params() = saved_np;
++        cur_refparams() = saved_rp;
++        vals[k] = costfunc(cands[k]);
++        tl_par_active = false;
++      }
++    };
++    *fans = flirt22::spec_opt::optimise_spec(
++        params, no_params, param_tol, costfunc, par_eval, no_its, itmax,
++        globaloptions::get().boundguess, globaloptions::get().optimisationtype);
++  } else {
++    *fans = MISCMATHS::optimise(params,no_params,param_tol,costfunc,no_its,itmax,
++                                globaloptions::get().boundguess,
++                                globaloptions::get().optimisationtype);
++  }
+ }
+ 
+ 
+@@ -525,20 +727,16 @@
+ 
+ void params12toN(ColumnVector& params)
+ {
+-  // Convert the full 12 dof param vector to a small param vector
+-  Tracer tr("params12toN");
+   ColumnVector nparams;
+-  nparams = pinv(globaloptions::get().parammask)*(params - globaloptions::get().refparams);
++  nparams = pinv(globaloptions::get().parammask)*(params - cur_refparams());
+   params = nparams;
+ }
+ 
+ 
+ void paramsNto12(ColumnVector& params)
+ {
+-  // Convert small param vector to full 12 dof param vector
+-  Tracer tr("paramsNto12");
+   ColumnVector param12;
+-  param12 = globaloptions::get().parammask*params + globaloptions::get().refparams;
++  param12 = globaloptions::get().parammask*params + cur_refparams();
+   params = param12;
+ }
+ 
+@@ -546,12 +744,11 @@
+ 
+ float subset_costfn(const ColumnVector& params)
+ {
+-  Tracer tr("subset_costfn");
+   ColumnVector param12;
+   param12 = params;
+   paramsNto12(param12);
+   float retval = costfn(param12);
+-  if (globaloptions::get().verbose>=7) {
++  if (!tl_par_active && globaloptions::get().verbose>=7) {
+     cout << globaloptions::get().impair->count() << " : ";
+     cout << retval << " :: " << param12.t() << endl;
+   }
+@@ -746,46 +943,73 @@
+   // set the initial translation (to align cog's)
+   //  trans = refvol.cog("scaled_mm") - initmat * testvol.cog("scaled_mm")
+   ColumnVector testcog(4), tcog(3);
+-  tcog = globaloptions::get().impair->testvol.cog("scaled_mm");
++  tcog = flirt22::fast_calc_cog(cur_testvol(), true);
+   testcog(1)=tcog(1); testcog(2)=tcog(2); testcog(3)=tcog(3); testcog(4)=1.0;
+   testcog = globaloptions::get().initmat * testcog;
+-  trans = globaloptions::get().impair->refvol.cog("scaled_mm");
++  trans = flirt22::fast_calc_cog(cur_refvol(), true);
+   trans(1) -= testcog(1);
+   trans(2) -= testcog(2);
+   trans(3) -= testcog(3);
+   globaloptions::get().refparams(4) = trans(1);
+   globaloptions::get().refparams(5) = trans(2);
+   globaloptions::get().refparams(6) = trans(3);
+-  for (int ix=0; ix<coarserx.Nrows(); ix++) {
+-    for (int iy=0; iy<coarsery.Nrows(); iy++) {
+-      for (int iz=0; iz<coarserz.Nrows(); iz++) {
+-	rx = coarserx(ix+1);
+-	ry = coarsery(iy+1);
+-	rz = coarserz(iz+1);
+-	globaloptions::get().refparams(1) = rx;
+-	globaloptions::get().refparams(2) = ry;
+-	globaloptions::get().refparams(3) = rz;
+-	params_8 = globaloptions::get().refparams;
+-	if (globaloptions::get().verbose>=4) {
+-	  cout << "Starting with " << params_8.t();
+-	  cout << "  and tolerance " << param_tol.t();
+-	}
+-	params12toN(params_8);
+-	optimise(params_8,globaloptions::get().parammask.Ncols(),
+-		 param_tol,no_its,&fans,subset_costfn);
+-	//		 param_tol,&no_its,&fans,subset_costfn);
+-	paramsNto12(params_8);
+-	tx(ix,iy,iz) = params_8(4);
+-	ty(ix,iy,iz) = params_8(5);
+-	tz(ix,iy,iz) = params_8(6);
+-	scale(ix,iy,iz) = params_8(7);
+-
+-	if (globaloptions::get().verbose>=4) {
+-	  cout << " dearranged: " << params_8.t();
+-	}
++  {
++    struct CoarseTask { int ix, iy, iz; ColumnVector refp, init_n; };
++    std::vector<CoarseTask> tasks;
++    tasks.reserve(static_cast<size_t>(coarserx.Nrows()) * coarsery.Nrows() * coarserz.Nrows());
++    for (int ix=0; ix<coarserx.Nrows(); ix++) {
++      for (int iy=0; iy<coarsery.Nrows(); iy++) {
++        for (int iz=0; iz<coarserz.Nrows(); iz++) {
++          globaloptions::get().refparams(1) = coarserx(ix+1);
++          globaloptions::get().refparams(2) = coarsery(iy+1);
++          globaloptions::get().refparams(3) = coarserz(iz+1);
++          ColumnVector refp = globaloptions::get().refparams;
++          ColumnVector p_n = refp;
++          params12toN(p_n);
++          tasks.push_back({ix, iy, iz, refp, p_n});
++        }
+       }
+-      if (globaloptions::get().verbose>=2) cout << "*";
++    }
++    std::vector<ColumnVector> res_p(tasks.size());
++    const int ncols = globaloptions::get().parammask.Ncols();
++    const bool do_par = flirt_can_outer_par(tasks.size());
++    if (do_par) {
++      prepare_par_costfn();
++      #pragma omp parallel for schedule(dynamic, 1)
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        tl_par_active = true;
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].refp;
++        ColumnVector p_n = tasks[t].init_n;
++        ColumnVector ptol = param_tol;
++        int local_its = 0;
++        float local_fans = 0.0f;
++        optimise(p_n, ncols, ptol, local_its, &local_fans, subset_costfn);
++        paramsNto12(p_n);
++        res_p[t] = p_n;
++        tl_par_active = false;
++      }
++    } else {
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].refp;
++        ColumnVector p_n = tasks[t].init_n;
++        ColumnVector ptol = param_tol;
++        int local_its = 0;
++        float local_fans = 0.0f;
++        optimise(p_n, ncols, ptol, local_its, &local_fans, subset_costfn);
++        paramsNto12(p_n);
++        res_p[t] = p_n;
++      }
+     }
++    for (size_t t = 0; t < tasks.size(); ++t) {
++      const auto& tk = tasks[t];
++      tx(tk.ix, tk.iy, tk.iz) = res_p[t](4);
++      ty(tk.ix, tk.iy, tk.iz) = res_p[t](5);
++      tz(tk.ix, tk.iy, tk.iz) = res_p[t](6);
++      scale(tk.ix, tk.iy, tk.iz) = res_p[t](7);
++    }
++    if (!tasks.empty()) globaloptions::get().refparams = tasks.back().refp;
+   }
+   if (globaloptions::get().verbose>=2) cout << endl;
+ 
+@@ -812,35 +1036,48 @@
+   float factorz = ((float) coarserz.Nrows()-1)
+                       / Max((float) 1.0,((float) finerz.Nrows()-1));
+   costs.reinitialize(finerx.Nrows(),finery.Nrows(),finerz.Nrows());
+-  for (int ix=0; ix<finerx.Nrows(); ix++) {
+-    for (int iy=0; iy<finery.Nrows(); iy++) {
+-      for (int iz=0; iz<finerz.Nrows(); iz++) {
+-	rx = finerx(ix+1);
+-	ry = finery(iy+1);
+-	rz = finerz(iz+1);
+-	globaloptions::get().refparams(1) = rx;
+-	globaloptions::get().refparams(2) = ry;
+-	globaloptions::get().refparams(3) = rz;
+-	xf = ((float) ix)*factorx;
+-	yf = ((float) iy)*factory;
+-	zf = ((float) iz)*factorz;
+-	txv = tx.interpolate(xf,yf,zf);
+-	tyv = ty.interpolate(xf,yf,zf);
+-	tzv = tz.interpolate(xf,yf,zf);
+-	scv = scale.interpolate(xf,yf,zf);
+-	if ((scv<0.5) || (scv>2.0))  scv = 1.0;
+-	if (globaloptions::get().dof<=6) scv = 1.0;
+-	globaloptions::get().refparams(4) = txv;
+-	globaloptions::get().refparams(5) = tyv;
+-	globaloptions::get().refparams(6) = tzv;
+-	globaloptions::get().refparams(7) = scv;
+-	globaloptions::get().refparams(8) = scv;
+-	globaloptions::get().refparams(9) = scv;
+-	params_8 = globaloptions::get().refparams;
+-	costs(ix,iy,iz) = costfn(params_8);
++  {
++    struct FineEvalTask { int ix, iy, iz; ColumnVector p; };
++    std::vector<FineEvalTask> tasks;
++    tasks.reserve(static_cast<size_t>(finerx.Nrows()) * finery.Nrows() * finerz.Nrows());
++    for (int ix=0; ix<finerx.Nrows(); ix++) {
++      for (int iy=0; iy<finery.Nrows(); iy++) {
++        for (int iz=0; iz<finerz.Nrows(); iz++) {
++          rx = finerx(ix+1); ry = finery(iy+1); rz = finerz(iz+1);
++          xf = ((float) ix)*factorx; yf = ((float) iy)*factory; zf = ((float) iz)*factorz;
++          txv = tx.interpolate(xf,yf,zf); tyv = ty.interpolate(xf,yf,zf);
++          tzv = tz.interpolate(xf,yf,zf); scv = scale.interpolate(xf,yf,zf);
++          if ((scv<0.5) || (scv>2.0)) scv = 1.0;
++          if (globaloptions::get().dof<=6) scv = 1.0;
++          globaloptions::get().refparams(1) = rx; globaloptions::get().refparams(2) = ry; globaloptions::get().refparams(3) = rz;
++          globaloptions::get().refparams(4) = txv; globaloptions::get().refparams(5) = tyv; globaloptions::get().refparams(6) = tzv;
++          globaloptions::get().refparams(7) = scv; globaloptions::get().refparams(8) = scv; globaloptions::get().refparams(9) = scv;
++          tasks.push_back({ix, iy, iz, globaloptions::get().refparams});
++        }
+       }
+-      if (globaloptions::get().verbose>=2) cout << "*";
+     }
++    std::vector<float> res_c(tasks.size(), 0.0f);
++    const bool do_par = flirt_can_outer_par(tasks.size());
++    if (do_par) {
++      prepare_par_costfn();
++      #pragma omp parallel for schedule(dynamic, 8)
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        tl_par_active = true;
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].p;
++        res_c[t] = costfn(tasks[t].p);
++        tl_par_active = false;
++      }
++    } else {
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].p;
++        res_c[t] = costfn(tasks[t].p);
++      }
++    }
++    for (size_t t = 0; t < tasks.size(); ++t) {
++      costs(tasks[t].ix, tasks[t].iy, tasks[t].iz) = res_c[t];
++    }
+   }
+   if (globaloptions::get().verbose>=2) cout << endl;
+ 
+@@ -877,44 +1114,74 @@
+     numsubcost = 1;
+   }
+   Matrix bestparams(numsubcost,13);
+-  int n=1;
+-  for (int ix=0; ix<finerx.Nrows(); ix++) {
+-    for (int iy=0; iy<finery.Nrows(); iy++) {
+-      for (int iz=0; iz<finerz.Nrows(); iz++) {
+-	if (costs(ix,iy,iz) < costthresh) {
+-	  rx = finerx(ix+1);
+-	  ry = finery(iy+1);
+-	  rz = finerz(iz+1);
+-	  xf = ((float) ix)*factorx;
+-	  yf = ((float) iy)*factory;
+-	  zf = ((float) iz)*factorz;
+-	  txv = tx.interpolate(xf,yf,zf);
+-	  tyv = ty.interpolate(xf,yf,zf);
+-	  tzv = tz.interpolate(xf,yf,zf);
+-	  scv = scale.interpolate(xf,yf,zf);
+-	  if ((scv<0.5) || (scv>2.0))  scv = 1.0;
+-	  if (globaloptions::get().dof<=6) scv = 1.0;
+-	  params_8 = 0.0;
+-	  params_8(1) = rx;  params_8(2) = ry;  params_8(3) = rz;
+-	  params_8(4) = txv; params_8(5) = tyv; params_8(6) = tzv;
+-	  params_8(7) = scv; params_8(8) = scv; params_8(9) = scv;
+-	  globaloptions::get().refparams = params_8;
+-	  params12toN(params_8);
+-	  optimise(params_8,globaloptions::get().parammask.Ncols(),
+-		   param_tol,no_its,&fans,subset_costfn);
+-	           //param_tol,&no_its,&fans,subset_costfn);
+-	  paramsNto12(params_8);
+-	  costs(ix,iy,iz) = fans;
+-	  bestparams(n,1) = fans;
+-	  bestparams.SubMatrix(n,n,2,13) = params_8.t();
+-	  n++;
+-	  if (globaloptions::get().verbose>=3) {
+-	    cout << "(" << ix << "," << iy << "," << iz << ") => " << fans
+-		 << " with " << params_8.t();
+-	  }
+-	}
++  {
++    struct SubTask { int ix, iy, iz; ColumnVector refp, init_n; };
++    std::vector<SubTask> tasks;
++    tasks.reserve(static_cast<size_t>(numsubcost));
++    for (int ix=0; ix<finerx.Nrows(); ix++) {
++      for (int iy=0; iy<finery.Nrows(); iy++) {
++        for (int iz=0; iz<finerz.Nrows(); iz++) {
++          if (costs(ix,iy,iz) < costthresh) {
++            rx = finerx(ix+1); ry = finery(iy+1); rz = finerz(iz+1);
++            xf = ((float) ix)*factorx; yf = ((float) iy)*factory; zf = ((float) iz)*factorz;
++            txv = tx.interpolate(xf,yf,zf); tyv = ty.interpolate(xf,yf,zf);
++            tzv = tz.interpolate(xf,yf,zf); scv = scale.interpolate(xf,yf,zf);
++            if ((scv<0.5) || (scv>2.0)) scv = 1.0;
++            if (globaloptions::get().dof<=6) scv = 1.0;
++            params_8 = 0.0;
++            params_8(1) = rx;  params_8(2) = ry;  params_8(3) = rz;
++            params_8(4) = txv; params_8(5) = tyv; params_8(6) = tzv;
++            params_8(7) = scv; params_8(8) = scv; params_8(9) = scv;
++            globaloptions::get().refparams = params_8;
++            ColumnVector p_n = params_8;
++            params12toN(p_n);
++            tasks.push_back({ix, iy, iz, params_8, p_n});
++          }
++        }
+       }
+     }
++    std::vector<float> res_f(tasks.size(), 0.0f);
++    std::vector<ColumnVector> res_p(tasks.size());
++    const int ncols = globaloptions::get().parammask.Ncols();
++    const bool do_par = flirt_can_outer_par(tasks.size());
++    if (do_par) {
++      prepare_par_costfn();
++      #pragma omp parallel for schedule(dynamic, 1)
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        tl_par_active = true;
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].refp;
++        ColumnVector p_n = tasks[t].init_n;
++        ColumnVector ptol = param_tol;
++        int local_its = 0;
++        float local_fans = 0.0f;
++        optimise(p_n, ncols, ptol, local_its, &local_fans, subset_costfn);
++        paramsNto12(p_n);
++        res_f[t] = local_fans;
++        res_p[t] = p_n;
++        tl_par_active = false;
++      }
++    } else {
++      for (size_t t = 0; t < tasks.size(); ++t) {
++        cur_no_params() = 12;
++        cur_refparams() = tasks[t].refp;
++        ColumnVector p_n = tasks[t].init_n;
++        ColumnVector ptol = param_tol;
++        int local_its = 0;
++        float local_fans = 0.0f;
++        optimise(p_n, ncols, ptol, local_its, &local_fans, subset_costfn);
++        paramsNto12(p_n);
++        res_f[t] = local_fans;
++        res_p[t] = p_n;
++      }
++    }
++    int n=1;
++    for (size_t t = 0; t < tasks.size(); ++t) {
++      costs(tasks[t].ix, tasks[t].iy, tasks[t].iz) = res_f[t];
++      bestparams(n, 1) = res_f[t];
++      bestparams.SubMatrix(n, n, 2, 13) = res_p[t].t();
++      n++;
++    }
+   }
+ 
+   if (globaloptions::get().verbose>=3) {
+@@ -988,10 +1255,22 @@
+   Tracer tr("aligncog");
+   Matrix resmat = affmat;
+   resmat(1,4) = resmat(2,4) = resmat(3,4) = 0.0;
++  static thread_local uint64_t cached_ep = 0;
++  static thread_local const float* cached_tp = nullptr;
++  static thread_local const float* cached_rp = nullptr;
++  static thread_local ColumnVector cached_tcog(3), cached_rcog(3);
++  const uint64_t cur_ep = flirt_v21_get_bin_epoch();
++  const auto& tv = cur_testvol();
++  const auto& rv = cur_refvol();
++  if (cached_ep != cur_ep || cached_tp != tv.fbegin() || cached_rp != rv.fbegin()) {
++    cached_tcog = flirt22::fast_calc_cog(tv, true);
++    cached_rcog = flirt22::fast_calc_cog(rv, true);
++    cached_ep = cur_ep;
++    cached_tp = tv.fbegin();
++    cached_rp = rv.fbegin();
++  }
+   ColumnVector transoff;
+-  transoff = resmat.SubMatrix(1,3,1,3)
+-    * globaloptions::get().impair->testvol.cog("scaled_mm")
+-    - globaloptions::get().impair->refvol.cog("scaled_mm");
++  transoff = resmat.SubMatrix(1,3,1,3) * cached_tcog - cached_rcog;
+   resmat(1,4) = -transoff(1);
+   resmat(2,4) = -transoff(2);
+   resmat(3,4) = -transoff(3);
+@@ -1003,8 +1282,8 @@
+ {
+   Tracer tr("alignpaxes");
+   Matrix paxref, paxtest;
+-  paxref = globaloptions::get().impair->refvol.principleaxes_mat();
+-  paxtest = globaloptions::get().impair->testvol.principleaxes_mat();
++  paxref = cur_refvol().principleaxes_mat();
++  paxtest = cur_testvol().principleaxes_mat();
+   ColumnVector rv, tv;
+   for (int n=1; n<=2; n++) {
+     rv = paxref.SubMatrix(1,3,n,n);
+@@ -1028,43 +1307,27 @@
+ 
+ int optimise_strategy0(Matrix& matresult, float& fans, int max_iterations=4)
+ {
+-  Tracer tr("optimise_strategy0");
+-  // the most basic strategy - just do a single optimisation run at the
+-  //  specified dof
+-
+-  if (globaloptions::get().verbose>3) {
++  if (!tl_par_active && globaloptions::get().verbose>3) {
+     cout << "Using subset cost function" << endl;
+   }
+-
+   ColumnVector params(12), params_N(12), param_tol(12), param_tol0(12),
+     param_tol1(12);
+   int no_its=0;
+-
+-  globaloptions::get().no_params = 12; // necessary for any subset_costfn call
+-
++  cur_no_params() = 12;
+   affmat2vector(matresult,12,params);
+-  globaloptions::get().refparams = params;
+-
+-  // calculate the parameter tolerances
+-  param_tol0 = globaloptions::get().refparams;
++  cur_refparams() = params;
++  param_tol0 = cur_refparams();
+   params12toN(param_tol0);
+   set_param_tols(param_tol1,12);
+-  param_tol1 = param_tol1 + globaloptions::get().refparams;
++  param_tol1 = param_tol1 + cur_refparams();
+   params12toN(param_tol1);
+   param_tol = param_tol1 - param_tol0;
+-
+-
+-  params_N = globaloptions::get().refparams;
++  params_N = cur_refparams();
+   params12toN(params_N);
+-  if (globaloptions::get().verbose>6) {
+-    cout << "Starting with " << params_N.t();
+-    cout << "  and tolerance " << param_tol.t();
+-  }
+   optimise(params_N,globaloptions::get().parammask.Ncols(),
+ 	   param_tol,no_its,&fans,subset_costfn,max_iterations);
+   paramsNto12(params_N);
+   params = params_N;
+-
+   vector2affine(params,12,matresult);
+   return no_its;
+ }
+@@ -1074,29 +1337,14 @@
+ int optimise_strategy1(Matrix& matresult, float& fans, int input_dof,
+ 		       int max_iterations=4)
+ {
+-  Tracer tr("optimise_strategy1");
+-  // the most basic strategy - just do a single optimisation run at the
+-  //  specified dof
+   int dof=input_dof;
+-  if (dof<6) {
+-    cerr << "Erroneous dof " << dof << " : using 6 instead\n";
+-    dof=6;
+-  }
+-  if (dof>12) {
+-    cerr << "Erroneous dof " << dof << " : using 12 instead\n";
+-    dof=12;
+-  }
+-
++  if (dof<6) dof=6;
++  if (dof>12) dof=12;
+   ColumnVector params(12), param_tol(12);
+   int no_its=0;
+-  globaloptions::get().no_params = dof;
+-  set_param_tols(param_tol,12);  // 12 used to be dof
++  cur_no_params() = dof;
++  set_param_tols(param_tol,12);
+   affmat2vector(matresult,dof,params);
+-  //optimise(params,dof,param_tol,&no_its,&fans,costfn,max_iterations);
+-  if (globaloptions::get().verbose>6) {
+-    cout << "Starting with " << params.t();
+-    cout << "  and tolerance " << param_tol.t();
+-  }
+   optimise(params,dof,param_tol,no_its,&fans,costfn,max_iterations);
+   vector2affine(params,dof,matresult);
+   return no_its;
+@@ -1216,24 +1464,50 @@
+   if (verbose>=3) {
+     cout << "After free optimisation, parameters are:" << endl;
+   }
+-  for (int n=1; n<=paramlist.Nrows(); n++) {
+-    params_8 = paramlist.SubMatrix(n,n,1,12).t();
+-    vector2affine(params_8,dof,matresult);
+-    premat = matresult;
+-    optimise_strategy1(matresult,costval,dof);
+-    // form the optimised and pre-optimised costs and matrices into a row
+-    reshape(reshapedmat,matresult,1,16);
+-    matrow(1,1) = costval;
+-    matrow.SubMatrix(1,1,2,17) = reshapedmat;
+-    matrow(1,18) = costfn(premat);
+-    reshape(reshapedmat,premat,1,16);
+-    matrow.SubMatrix(1,1,19,34) = reshapedmat;
+-    // add the row to the optimised list (ordered by optimised cost)
+-    add2list(matrow,opt_matrixlist,rms_min);
+-    if (verbose>=3) {
+-      affmat2vector(matresult,12,params_8);
+-      cout << costval << " ::: " << params_8.t();
++  {
++    const int ncand = paramlist.Nrows();
++    std::vector<Matrix> cand_rows(static_cast<size_t>(ncand));
++    const bool do_par = flirt_can_outer_par(static_cast<size_t>(ncand));
++    if (do_par) {
++      prepare_par_costfn();
++      #pragma omp parallel for schedule(dynamic, 1)
++      for (int n = 1; n <= ncand; ++n) {
++        tl_par_active = true;
++        ColumnVector p8 = paramlist.SubMatrix(n, n, 1, 12).t();
++        Matrix mres(4, 4), pm(4, 4), rsh(1, 16), row(1, 34);
++        vector2affine(p8, dof, mres);
++        pm = mres;
++        float cv = 0.0f;
++        optimise_strategy1(mres, cv, dof);
++        reshape(rsh, mres, 1, 16);
++        row(1, 1) = cv;
++        row.SubMatrix(1, 1, 2, 17) = rsh;
++        row(1, 18) = costfn(pm);
++        reshape(rsh, pm, 1, 16);
++        row.SubMatrix(1, 1, 19, 34) = rsh;
++        cand_rows[static_cast<size_t>(n - 1)] = row;
++        tl_par_active = false;
++      }
++    } else {
++      for (int n = 1; n <= ncand; ++n) {
++        ColumnVector p8 = paramlist.SubMatrix(n, n, 1, 12).t();
++        Matrix mres(4, 4), pm(4, 4), rsh(1, 16), row(1, 34);
++        vector2affine(p8, dof, mres);
++        pm = mres;
++        float cv = 0.0f;
++        optimise_strategy1(mres, cv, dof);
++        reshape(rsh, mres, 1, 16);
++        row(1, 1) = cv;
++        row.SubMatrix(1, 1, 2, 17) = rsh;
++        row(1, 18) = costfn(pm);
++        reshape(rsh, pm, 1, 16);
++        row.SubMatrix(1, 1, 19, 34) = rsh;
++        cand_rows[static_cast<size_t>(n - 1)] = row;
++      }
+     }
++    for (int n = 1; n <= ncand; ++n) {
++      add2list(cand_rows[static_cast<size_t>(n - 1)], opt_matrixlist, rms_min);
++    }
+   }
+   globaloptions::get().verbose = verbose;
+   globaloptions::get().currentcostfn = globaloptions::get().maincostfn;
+@@ -1384,17 +1658,35 @@
+   short dtype=0;
+   float minval=0.0, maxval=0.0;
+   if (!read_testvol) {
+-    FLIRT_read_volume(testvol,globaloptions::get().inputfname);
+-    dtype = NEWIMAGE::dtype(globaloptions::get().inputfname);
++    if (flirt23::fast_read_volume_f32_shm(testvol, globaloptions::get().inputfname, &dtype)) {
++      if (fabs(globaloptions::get().basescale - 1.0) > 1e-5) {
++        testvol.setxdim(testvol.xdim() / globaloptions::get().basescale);
++        testvol.setydim(testvol.ydim() / globaloptions::get().basescale);
++        testvol.setzdim(testvol.zdim() / globaloptions::get().basescale);
++      }
++    } else {
++      FLIRT_read_volume(testvol, globaloptions::get().inputfname);
++      dtype = NEWIMAGE::dtype(globaloptions::get().inputfname);
++    }
+     if (!globaloptions::get().forcedatatype)
+       globaloptions::get().datatype = dtype;
+     if (testvol.zsize()==1) {
+       double_end_slices(testvol);
+     }
+ 
+-    minval = testvol.robustmin();
+-    maxval = testvol.robustmax();
+-    if (globaloptions::get().clamping) clamp(testvol,minval,maxval);
++    {
++      std::vector<float> rlim = flirt22::fast_robustlimits(testvol);
++      minval = rlim[0]; maxval = rlim[1];
++    }
++    if (globaloptions::get().clamping && !(maxval < minval)) {
++      const size_t nv = static_cast<size_t>(testvol.totalElements());
++      float* tp = testvol.nsfbegin();
++      #pragma omp parallel for schedule(static)
++      for (size_t i = 0; i < nv; ++i) {
++        if (tp[i] > maxval) tp[i] = maxval;
++        else if (tp[i] < minval) tp[i] = minval;
++      }
++    }
+ 
+     if (globaloptions::get().useweights) {
+       if (globaloptions::get().testweightfname.length()>0) {
+@@ -1438,9 +1730,19 @@
+   }
+ 
+   float minval=0.0, maxval=0.0;
+-  minval = refvol.robustmin();
+-  maxval = refvol.robustmax();
+-  if (globaloptions::get().clamping) clamp(refvol,minval,maxval);
++  {
++    std::vector<float> rlim = flirt22::fast_robustlimits(refvol);
++    minval = rlim[0]; maxval = rlim[1];
++  }
++  if (globaloptions::get().clamping && !(maxval < minval)) {
++    const size_t nv = static_cast<size_t>(refvol.totalElements());
++    float* rp = refvol.nsfbegin();
++    #pragma omp parallel for schedule(static)
++    for (size_t i = 0; i < nv; ++i) {
++      if (rp[i] > maxval) rp[i] = maxval;
++      else if (rp[i] < minval) rp[i] = minval;
++    }
++  }
+ 
+   if (globaloptions::get().useweights) {
+     if (globaloptions::get().refweightfname.length()>0) {
+@@ -1494,7 +1796,7 @@
+ 
+ volume<float> filter_subsample_by_2(const volume<float>& vin)
+ {
+-  return subsample_by_2(vin);
++  return flirt22::fast_subsample_by_2(vin);
+ }
+ 
+ volume<float> filter_blur(const volume<float>& vin)
+@@ -1508,7 +1810,7 @@
+ {
+   volume<float> tmpvol;
+   tmpvol = blur(vin,global_sampling);
+-  tmpvol = isotropic_resample(tmpvol,global_sampling);
++  tmpvol = flirt22::fast_isotropic_resample(tmpvol,global_sampling);
+   return tmpvol;
+ }
+ 
+@@ -1603,9 +1905,18 @@
+   if (globaloptions::get().verbose >= 2)
+     cout << "Resampling refvol isotropically: " << sampling << endl;
+ 
+-  // isotropically resample the volume
+-  filter_image(refvol,refvol,global_refweight,sampl,
+-	       globaloptions::get().useweights,filter_resamp_blur);
++  // isotropically resample the volume (zero-copy blur_into when unweighted!)
++  if (flirt23::toggle_prep_v23() && !globaloptions::get().useweights) {
++    flirt23::blur_into(refvol, sampl, refvol);
++    if (flirt23::can_identity_isotropic_resample(refvol, sampl)) {
++      refvol.setdims(sampl, sampl, sampl);
++    } else {
++      refvol = NEWIMAGE::isotropic_resample(refvol, sampl);
++    }
++  } else {
++    filter_image(refvol,refvol,global_refweight,sampl,
++                 globaloptions::get().useweights,filter_resamp_blur);
++  }
+   if (globaloptions::get().verbose>=2) print_volume_info(refvol,"Refvol");
+ 
+   return 0;
+@@ -2071,11 +2382,13 @@
+ 
+   if (option=="smoothing") {
+     globaloptions::get().smoothsize = fvalues(1);
++    if (g_fast_cr.active) g_fast_cr.smoothsize = globaloptions::get().smoothsize;
+     if (globaloptions::get().impair)
+       globaloptions::get().impair->smoothsize = globaloptions::get().smoothsize;
+     return 0;
+   } else if (option=="fuzzyfraction") {
+     globaloptions::get().fuzzyfrac = fvalues(1);
++    if (g_fast_cr.active) g_fast_cr.fuzzyfrac = globaloptions::get().fuzzyfrac;
+     if (globaloptions::get().impair)
+       globaloptions::get().impair->fuzzyfrac = globaloptions::get().fuzzyfrac;
+     return 0;
+@@ -2090,7 +2403,7 @@
+     globaloptions::get().currentcostfn = costfn_type(words[2]);
+     globaloptions::get().maincostfn = costfn_type(words[2]);
+     globaloptions::get().searchcostfn = costfn_type(words[2]);
+-    if (globaloptions::get().impair)
++    if (g_fast_cr.active || globaloptions::get().impair)
+       setcostfntype(globaloptions::get().currentcostfn);
+     return 0;
+   } else if (option=="tolerance") {
+@@ -2128,6 +2441,7 @@
+     globaloptions::get().min_sampling = fvalues(1);
+     return 0;
+   } else if (option=="bbrstep") {
++    if (g_fast_cr.active) materialize_impair();
+     globaloptions::get().impair->set_bbr_step(fvalues(1));
+     return 0;
+   } else {
+@@ -2330,28 +2644,53 @@
+   int dof = Min(globaloptions::get().dof,usrdof);
+   ColumnVector params(12);
+   RowVector rowresult(17);
+-  for (unsigned int crow=usrrow1; crow<=Min(usrrow2,usrmatptr->size()); crow++)
+-    {
+-      // the pre-optimised case with perturbations
++  if (usrmatptr == stdresultmat) {
++    for (unsigned int crow=usrrow1; crow<=Min(usrrow2,usrmatptr->size()); crow++) {
+       Matrix reshaped = (*usrmatptr)[crow-1].SubMatrix(1,1,2,17);
+-      reshape(matresult,reshaped,4,4);
+-      affmat2vector(matresult,12,params);
+-      // use the elementwise product to produce the perturbation
+-      if (usrperturbrelative) {
+-	params += SP(usrperturbation,delta); // rel
++      reshape(matresult,reshaped,4,4); affmat2vector(matresult,12,params);
++      if (usrperturbrelative) params += SP(usrperturbation,delta); else params += usrperturbation;
++      vector2affine(params,12,matresult);
++      float costval = measure_cost(matresult,dof);
++      reshape(reshaped,matresult,1,16); rowresult(1) = costval;
++      rowresult.SubMatrix(1,1,2,17) = reshaped; stdresultmat->push_back(rowresult);
++    }
++  } else {
++    const unsigned int row_end = Min(usrrow2, static_cast<unsigned int>(usrmatptr->size()));
++    if (usrrow1 <= row_end) {
++      const size_t ntasks = static_cast<size_t>(row_end - usrrow1 + 1);
++      std::vector<Matrix> mats(ntasks);
++      for (size_t t = 0; t < ntasks; ++t) {
++        Matrix reshaped = (*usrmatptr)[usrrow1 - 1 + t].SubMatrix(1,1,2,17);
++        reshape(mats[t], reshaped, 4, 4);
++        affmat2vector(mats[t], 12, params);
++        if (usrperturbrelative) params += SP(usrperturbation, delta);
++        else params += usrperturbation;
++        vector2affine(params, 12, mats[t]);
++      }
++      std::vector<float> costs_out(ntasks, 0.0f);
++      const bool do_par = flirt_can_outer_par(ntasks);
++      if (do_par) {
++        prepare_par_costfn();
++        #pragma omp parallel for schedule(dynamic, 1)
++        for (size_t t = 0; t < ntasks; ++t) {
++          tl_par_active = true;
++          costs_out[t] = measure_cost(mats[t], dof);
++          tl_par_active = false;
++        }
+       } else {
+-	params += usrperturbation; // abs
++        for (size_t t = 0; t < ntasks; ++t) {
++          costs_out[t] = measure_cost(mats[t], dof);
++        }
+       }
+-      vector2affine(params,12,matresult);
+-
+-      float costval=0.0;
+-      costval = measure_cost(matresult,dof);
+-      reshape(reshaped,matresult,1,16);
+-      rowresult(1) = costval;
+-      rowresult.SubMatrix(1,1,2,17) = reshaped;
+-      // store result
+-      stdresultmat->push_back(rowresult);
++      for (size_t t = 0; t < ntasks; ++t) {
++        Matrix reshaped(1, 16);
++        reshape(reshaped, mats[t], 1, 16);
++        rowresult(1) = costs_out[t];
++        rowresult.SubMatrix(1,1,2,17) = reshaped;
++        stdresultmat->push_back(rowresult);
++      }
+     }
++  }
+ }
+ 
+ 
+@@ -2424,32 +2763,94 @@
+   int dof = Min(globaloptions::get().dof,usrdof);
+   ColumnVector params(12);
+   RowVector rowresult(17);
+-  for (unsigned int crow=usrrow1; crow<=Min(usrrow2,usrmatptr->size()); crow++)
+-    {
+-      // the pre-optimised case with perturbations
++  if (usrmatptr == stdresultmat) {
++    for (unsigned int crow=usrrow1; crow<=Min(usrrow2,usrmatptr->size()); crow++) {
+       Matrix reshaped = (*usrmatptr)[crow-1].SubMatrix(1,1,2,17);
+-      reshape(matresult,reshaped,4,4);
+-      affmat2vector(matresult,12,params);
+-      // use the elementwise product to produce the perturbation
+-      if (usrperturbrelative) {
+-	params += SP(usrperturbation,delta); // rel
+-      } else {
+-	params += usrperturbation; // abs
+-      }
+-      vector2affine(params,12,matresult);
+-
+-      float costval=0.0;
+-      if (globaloptions::get().usrsubset) {
+-	optimise_strategy0(matresult,costval,usrmaxitn);
++      reshape(matresult,reshaped,4,4); affmat2vector(matresult,12,params);
++      if (usrperturbrelative) params += SP(usrperturbation,delta); else params += usrperturbation;
++      vector2affine(params,12,matresult);
++      float costval = 0.0f;
++      if (globaloptions::get().usrsubset) optimise_strategy0(matresult,costval,usrmaxitn);
++      else optimise_strategy1(matresult,costval,dof,usrmaxitn);
++      reshape(reshaped,matresult,1,16); rowresult(1) = costval;
++      rowresult.SubMatrix(1,1,2,17) = reshaped; stdresultmat->push_back(rowresult);
++    }
++  } else {
++    const unsigned int row_end = Min(usrrow2, static_cast<unsigned int>(usrmatptr->size()));
++    if (usrrow1 <= row_end) {
++      const size_t ntasks = static_cast<size_t>(row_end - usrrow1 + 1);
++      std::vector<Matrix> mats(ntasks);
++      for (size_t t = 0; t < ntasks; ++t) {
++        Matrix reshaped = (*usrmatptr)[usrrow1 - 1 + t].SubMatrix(1,1,2,17);
++        reshape(mats[t], reshaped, 4, 4);
++        affmat2vector(mats[t], 12, params);
++        if (usrperturbrelative) params += SP(usrperturbation, delta);
++        else params += usrperturbation;
++        vector2affine(params, 12, mats[t]);
++      }
++      std::vector<float> costs_out(ntasks, 0.0f);
++      const bool use_sub = globaloptions::get().usrsubset;
++      const bool do_par = (!use_sub) && flirt_can_outer_par(ntasks);
++      const bool do_uf12_handoff =
++          (!use_sub) && (!do_par) && (ntasks == 2) &&
++          flirt23::toggle_uf12_handoff() && flirt23::toggle_2mm_v23() &&
++          (flirt_max_thr() == 8) &&
++#ifdef _OPENMP
++          (!omp_in_parallel()) &&
++#endif
++          g_fast_cr.active &&
++          !globaloptions::get().useweights && (globaloptions::get().pe_dir == 0) &&
++          (globaloptions::get().currentcostfn == NEWIMAGE::CorrRatio) &&
++          std::isfinite(g_fast_cr.smoothsize) && (g_fast_cr.smoothsize > 0.0f) &&
++          (g_fast_cr.no_bins <= 2048) &&
++          (int64_t(cur_refvol().xsize()) * cur_refvol().ysize() * cur_refvol().zsize() >= 250000);
++      if (do_uf12_handoff) {
++        prepare_par_costfn();
++        const auto& rv = cur_refvol();
++        (void)flirt23::ref_row_bounds_cache().get(
++            g_fast_cr.bindex.data(),
++            static_cast<unsigned int>(rv.xsize()),
++            static_cast<unsigned int>(rv.ysize()),
++            static_cast<unsigned int>(rv.zsize()),
++            g_fast_cr.no_bins);
++        struct UF12Ctx {
++          std::vector<Matrix>* mats;
++          std::vector<float>* costs;
++          int dof;
++          int maxitn;
++        } uf_ctx{&mats, &costs_out, dof, usrmaxitn};
++        auto cand_cb = [](int c, void* raw_p) {
++          auto* u = static_cast<UF12Ctx*>(raw_p);
++          tl_par_active = true;
++          optimise_strategy1((*u->mats)[static_cast<size_t>(c)], (*u->costs)[static_cast<size_t>(c)],
++                             u->dof, u->maxitn);
++          tl_par_active = false;
++        };
++        flirt23::run_uf12_handoff_8c(cand_cb, &uf_ctx);
++      } else if (do_par) {
++        prepare_par_costfn();
++        #pragma omp parallel for schedule(dynamic, 1)
++        for (size_t t = 0; t < ntasks; ++t) {
++          tl_par_active = true;
++          if (use_sub) optimise_strategy0(mats[t], costs_out[t], usrmaxitn);
++          else optimise_strategy1(mats[t], costs_out[t], dof, usrmaxitn);
++          tl_par_active = false;
++        }
+       } else {
+-	optimise_strategy1(matresult,costval,dof,usrmaxitn);
++        for (size_t t = 0; t < ntasks; ++t) {
++          if (use_sub) optimise_strategy0(mats[t], costs_out[t], usrmaxitn);
++          else optimise_strategy1(mats[t], costs_out[t], dof, usrmaxitn);
++        }
+       }
+-      reshape(reshaped,matresult,1,16);
+-      rowresult(1) = costval;
+-      rowresult.SubMatrix(1,1,2,17) = reshaped;
+-      // store result
+-      stdresultmat->push_back(rowresult);
++      for (size_t t = 0; t < ntasks; ++t) {
++        Matrix reshaped(1, 16);
++        reshape(reshaped, mats[t], 1, 16);
++        rowresult(1) = costs_out[t];
++        rowresult.SubMatrix(1,1,2,17) = reshaped;
++        stdresultmat->push_back(rowresult);
++      }
+     }
++  }
+ }
+ 
+ 
+@@ -2476,73 +2877,126 @@
+     print_volume_info(testvol,"testvol DEBUG");
+   }
+ 
+-  // refresh the testvol (get rid of previous blurred version)
++  const bool scale_ok = (forcescale) || (globaloptions::get().min_sampling <= 1.25 * scale);
++  if (can_use_fast_cr()) {
++    if (!read_testvol) get_testvol(testvol);
++    flirt_v5_invalidate_cell_nz();
++    flirt_v21_bump_bin_epoch();
++    if (scale_ok) {
++      globaloptions::get().lastsampling = scale;
++      // Zero-copy blur directly from global_init_testvol -> preallocated testvol (0 alloc, 0 copy!)
++      if (flirt23::toggle_prep_v23()) {
++        flirt23::blur_into(global_init_testvol, scale, testvol);
++      } else {
++        filter_image(testvol, global_init_testvol, global_testweight, scale, false, filter_blur);
++      }
++      volume<float>* refvolnew = nullptr;
++      if (fabs(scale - 8.0) < 0.01) {
++        refvolnew = &refvol_8;
++      } else if (fabs(scale - 4.0) < 0.01) {
++        refvolnew = &refvol_4;
++      } else if (fabs(scale - 2.0) < 0.01) {
++        refvolnew = &refvol_2;
++      } else if (global_scale1OK && (fabs(scale - 1.0) < 0.01)) {
++        refvolnew = &refvol;
++      } else {
++        global_scale1OK = false;
++        volume<float> tmpvol;
++        get_refvol(tmpvol);
++        resample_refvol(tmpvol, scale);
++        refvol = tmpvol;
++        refvolnew = &refvol;
++      }
++      if (globaloptions::get().impair) {
++        delete globaloptions::get().impair;
++        globaloptions::get().impair = nullptr;
++      }
++      const int nb = int(globaloptions::get().no_bins / scale);
++      g_active_impair_bins = nb;
++      g_tl_src_impair = nullptr;
++      g_fast_cr.active = true;
++      g_fast_cr.refp = refvolnew;
++      g_fast_cr.testp = &testvol;
++      g_fast_cr.no_bins = nb;
++      g_fast_cr.smoothsize = globaloptions::get().smoothsize;
++      g_fast_cr.fuzzyfrac = globaloptions::get().fuzzyfrac;
++      g_fast_cr.testCog = flirt22::fast_calc_cog(testvol, true);
++      build_bindex_omp(*refvolnew, nb, g_fast_cr.bindex);
++      flirt_v5_prewarm_cell_nz(g_fast_cr.testp);
++      flirt_v21_bump_bin_epoch();
++    } else if (g_fast_cr.active) {
++      // Faithful to stock FSL: rejected `setscale 1` switches testvol reference to unblurred
++      // global_init_testvol (ZERO 28.9 MB copy!) while preserving testCog from the previous scale!
++      g_fast_cr.testp = &global_init_testvol;
++      flirt_v5_prewarm_cell_nz(g_fast_cr.testp);
++    } else {
++      get_testvol(testvol);
++      if (globaloptions::get().impair) flirt_v5_prewarm_cell_nz(&globaloptions::get().impair->testvol);
++    }
++    return;
++  }
++
++  // Fallback stock Costfn path (weights, non-CorrRatio, BBR, debug, verbose >= 3)
++  if (g_fast_cr.active) materialize_impair();
+   get_testvol(testvol);
++  flirt_v5_invalidate_cell_nz();
++  flirt_v21_bump_bin_epoch();
+ 
+-  if ( (forcescale) || (globaloptions::get().min_sampling<=1.25 * scale) ) {  // MJ NOTE: SHOULD THE SCALE BE FORCED TO BE THE NEXT HIGHEST SENSIBLE ONE TO STOP IT STARTING AT 8MM (THE DEFAULT) AND THEN NOT GOING TO 1MM (BUT INSTEAD MAKING IT GO TO 2MM?)
++  if (scale_ok) {
+     globaloptions::get().lastsampling = scale;
+-    // blur test volume to correct scale
+     volume<float> testvolnew;
+     filter_image(testvolnew,testvol,global_testweight,scale,
+-		 globaloptions::get().useweights,filter_blur);
++                 globaloptions::get().useweights,filter_blur);
+     if (globaloptions::get().useweights) {
+       filter_weight(global_testweight,global_testweight,scale,filter_blur);
+     }
+     testvol = testvolnew;
+ 
+-    // select correct refvol
+     volume<float> *refvolnew=0;
+     if (fabs(scale-8.0)<0.01) {
+       refvolnew = &refvol_8;
+-      if (globaloptions::get().useweights) {
+-	global_refweight = global_refweight8;
+-      }
++      if (globaloptions::get().useweights) { global_refweight = global_refweight8; }
+     } else if (fabs(scale-4.0)<0.01) {
+       refvolnew = &refvol_4;
+-      if (globaloptions::get().useweights) {
+-	global_refweight = global_refweight4;
+-      }
++      if (globaloptions::get().useweights) { global_refweight = global_refweight4; }
+     } else if (fabs(scale-2.0)<0.01) {
+       refvolnew = &refvol_2;
+-      if (globaloptions::get().useweights) {
+-	global_refweight = global_refweight2;
+-      }
++      if (globaloptions::get().useweights) { global_refweight = global_refweight2; }
+     } else if (global_scale1OK && (fabs(scale-1.0)<0.01) ) {
+       refvolnew = &refvol;
+-      if (globaloptions::get().useweights) {
+-	global_refweight = global_refweight1;
+-      }
++      if (globaloptions::get().useweights) { global_refweight = global_refweight1; }
+     } else {
+-      // make a new refvol at this requested scale
+       global_scale1OK = false;
+       volume<float> tmpvol;
+-      get_refvol(tmpvol);  // gets raw refvol and global_refweight
++      get_refvol(tmpvol);
+       resample_refvol(tmpvol,scale);
+-      refvol = tmpvol;  // destroy base refvol!
++      refvol = tmpvol;
+       refvolnew = &refvol;
+       if (globaloptions::get().useweights) {
+-	resample_refvol(global_refweight,scale);
+-	global_refweight1 = global_refweight;  // destroy global_refweight
++        resample_refvol(global_refweight,scale);
++        global_refweight1 = global_refweight;
+       }
+     }
+     if (globaloptions::get().useweights) {
+       globalpair = new Costfn(*refvolnew,testvol,
+-			      global_refweight,global_testweight);
++                              global_refweight,global_testweight);
+     } else {
+       globalpair = new Costfn(*refvolnew,testvol);
+     }
+ 
+     setup_costfn(globalpair,globaloptions::get().currentcostfn,
+-		 int(globaloptions::get().no_bins/scale),
+-		 globaloptions::get().smoothsize,globaloptions::get().fuzzyfrac);
++                 int(globaloptions::get().no_bins/scale),
++                 globaloptions::get().smoothsize,globaloptions::get().fuzzyfrac);
+     if (globaloptions::get().verbose>=3) {
+       if (globaloptions::get().impair) {
+-	cout << "Previous scale used " << globaloptions::get().impair->count()
+-	     << " cost function evaluations" << endl;
++        cout << "Previous scale used " << globaloptions::get().impair->count()
++             << " cost function evaluations" << endl;
+       }
+     }
+     if (globaloptions::get().impair)  delete globaloptions::get().impair;
+     globaloptions::get().impair = globalpair;
++  } else if (globaloptions::get().impair) {
++    flirt_v5_prewarm_cell_nz(&globaloptions::get().impair->testvol);
+   }
+ }
+ 
+@@ -2827,7 +3281,7 @@
+     MatVecPtr src;
+     int d1, d2;
+     parsematname(words[1],src,d1,d2);
+-    usrsetrowqsform(src,refvol,testvol);
++    usrsetrowqsform(src, refvol, g_fast_cr.active ? *g_fast_cr.testp : testvol);
+   } else if (words[0]=="setrowparams") {
+     // SETROWPARAMS
+     if (words.size()<14) {
+@@ -2937,8 +3391,8 @@
+         globaloptions::get().min_sampling = min_sampling;
+     }
+     if (globaloptions::get().verbose>=3) {
+-      cout << "CoG for refvol is:  " << refvol.cog("scaled_mm").t();
+-      cout << "CoG for testvol is:  " << testvol.cog("scaled_mm").t();
++      cout << "CoG for refvol is:  " << flirt22::fast_calc_cog(refvol, true).t();
++      cout << "CoG for testvol is:  " << flirt22::fast_calc_cog(testvol, true).t();
+     }
+ 
+     // CREATE THE VARIOUS SUB-SAMPLED REFERENCE VOLUMES FOR THE MULTI-SCALE
+@@ -3005,8 +3459,11 @@
+     }
+ 
+ 
+-    // TESTVOL RESAMPLING
+-    if (globaloptions::get().resample) {
++    // Skip dead pre-schedule 8mm testvol blur when default schedule immediately runs `setscale 8`!
++    const bool skip_dead_pre8 = (!globaloptions::get().debug && globaloptions::get().verbose < 2 &&
++                                 globaloptions::get().schedulefname.length() < 1 && !globaloptions::get().mode2D &&
++                                 (globaloptions::get().force_scaling || globaloptions::get().min_sampling <= 10.0f));
++    if (globaloptions::get().resample && !skip_dead_pre8) {
+       volume<float> testvol_8;
+       filter_image(testvol_8,testvol,global_testweight,8.0,
+                    globaloptions::get().useweights,filter_blur);
+@@ -3030,21 +3487,20 @@
+ 
+ 
+     // set up image pair and global pointer, plus setup cost function params
+-    if (globaloptions::get().impair)  delete globaloptions::get().impair;
+-    global_refweight = global_refweight8;
+-    globaloptions::get().lastsampling = 8;
+-    if (globaloptions::get().useweights) {
+-      globaloptions::get().impair  = new Costfn(refvol_8,testvol,
+-                                                global_refweight,
+-                                                global_testweight);
+-    } else {
+-      globaloptions::get().impair = new Costfn(refvol_8,testvol);
+-    }
+-
+     globaloptions::get().currentcostfn = globaloptions::get().maincostfn;
+-    setup_costfn(globaloptions::get().impair, globaloptions::get().currentcostfn,
+-                 globaloptions::get().no_bins/8,
+-                 globaloptions::get().smoothsize,globaloptions::get().fuzzyfrac);
++    if (!skip_dead_pre8) {
++      if (globaloptions::get().impair) delete globaloptions::get().impair;
++      global_refweight = global_refweight8;
++      globaloptions::get().lastsampling = 8;
++      if (globaloptions::get().useweights) {
++        globaloptions::get().impair = new Costfn(refvol_8, testvol, global_refweight, global_testweight);
++      } else {
++        globaloptions::get().impair = new Costfn(refvol_8, testvol);
++      }
++      setup_costfn(globaloptions::get().impair, globaloptions::get().currentcostfn,
++                   globaloptions::get().no_bins / 8,
++                   globaloptions::get().smoothsize, globaloptions::get().fuzzyfrac);
++    }
+     if (globaloptions::get().verbose>=2) print_volume_info(testvol,"TESTVOL");
+ 
+ 
+@@ -3076,9 +3532,230 @@
+       schedulefile.close();
+     }
+ 
+-    // interpret each line in the schedule command vector
++    // interpret each line in the schedule command vector (lossless consecutive optimise batching
++    // looking past comments + `clear M` + `setrow M` for M != U so US:1-3 + UP:1-3 + UQ fuse into 7 tasks!)
+     bool skip=false;
+     for (unsigned int i=0; i<schedulecoms.size(); i++) {
++      // Wave 6 Breakthrough 5B: Fuse `measurecost S` + `copy U US` + `clear U` + `measurecost P`!
++      if (!skip && !globaloptions::get().usrsubset && flirt_max_thr() > 1 && flirt23::toggle_lpt_v23()) {
++        std::vector<string> w0;
++        parseline(schedulecoms[i], w0);
++        if (w0.size() >= 5 && w0[0] == "measurecost") {
++          auto next_noncomment = [&](unsigned int pos) -> unsigned int {
++            while (pos < schedulecoms.size()) {
++              std::vector<string> tw;
++              parseline(schedulecoms[pos], tw);
++              if (!tw.empty() && tw[0][0] != '#') return pos;
++              ++pos;
++            }
++            return static_cast<unsigned int>(schedulecoms.size());
++          };
++          const unsigned int i_cp = next_noncomment(i + 1u);
++          const unsigned int i_cl = (i_cp < schedulecoms.size()) ? next_noncomment(i_cp + 1u) : static_cast<unsigned int>(schedulecoms.size());
++          const unsigned int i_m2 = (i_cl < schedulecoms.size()) ? next_noncomment(i_cl + 1u) : static_cast<unsigned int>(schedulecoms.size());
++          if (i_m2 < schedulecoms.size()) {
++            std::vector<string> w_cp, w_cl, w_m2;
++            parseline(schedulecoms[i_cp], w_cp);
++            parseline(schedulecoms[i_cl], w_cl);
++            parseline(schedulecoms[i_m2], w_m2);
++            MatVecPtr const u_ptr = &(globaloptions::get().usrmat[0]);
++            if (w_cp.size() >= 3 && w_cp[0] == "copy" &&
++                w_cl.size() >= 2 && w_cl[0] == "clear" &&
++                w_m2.size() >= 5 && w_m2[0] == "measurecost") {
++              MatVecPtr src1 = nullptr, cp_src = nullptr, cp_dst = nullptr, cl_dst = nullptr, src2 = nullptr;
++              int r1_a = 1, r2_a = 999999, cp_r1 = 1, cp_r2 = 999999, d1 = 1, d2 = 1, r1_b = 1, r2_b = 999999;
++              parsematname(w0[2], src1, r1_a, r2_a);
++              parsematname(w_cp[1], cp_src, cp_r1, cp_r2);
++              parsematname(w_cp[2], cp_dst, d1, d2);
++              parsematname(w_cl[1], cl_dst, d1, d2);
++              parsematname(w_m2[2], src2, r1_b, r2_b);
++              if (src1 && src2 && cp_src == u_ptr && cl_dst == u_ptr &&
++                  src1 != u_ptr && src2 != u_ptr && cp_dst && cp_dst != u_ptr && cp_dst != src2) {
++                auto parse_mc = [&](const std::vector<string>& bw, MatVecPtr src, int r1, int r2,
++                                    const Matrix& delta, std::vector<Matrix>& out_m, std::vector<int>& out_d) {
++                  int usrdof = 12;
++                  setscalarvariable(bw[1], usrdof);
++                  ColumnVector pert(12); pert = 0.0;
++                  bool rel = true;
++                  unsigned int wn = 3; float tp = 0.0f;
++                  while (wn < bw.size() && bw[wn] != "rel" && bw[wn] != "abs") {
++                    if (wn - 2 <= 12) { setscalarvariable(bw[wn], tp); pert(wn - 2) = tp; }
++                    wn++;
++                  }
++                  if (wn < bw.size() && bw[wn] == "abs") rel = false;
++                  const int dof = Min(globaloptions::get().dof, usrdof);
++                  const unsigned int re = Min(static_cast<unsigned int>(r2), static_cast<unsigned int>(src->size()));
++                  for (unsigned int cr = static_cast<unsigned int>(r1); cr <= re; ++cr) {
++                    Matrix rsh = (*src)[cr - 1].SubMatrix(1, 1, 2, 17), mat(4, 4);
++                    ColumnVector p(12);
++                    reshape(mat, rsh, 4, 4);
++                    affmat2vector(mat, 12, p);
++                    if (rel) p += SP(pert, delta); else p += pert;
++                    vector2affine(p, 12, mat);
++                    out_m.push_back(mat);
++                    out_d.push_back(dof);
++                  }
++                };
++                Matrix delta, perturbmask;
++                set_perturbations(delta, perturbmask);
++                std::vector<Matrix> all_mats;
++                std::vector<int> all_dofs;
++                parse_mc(w0, src1, r1_a, r2_a, delta, all_mats, all_dofs);
++                const size_t n1 = all_mats.size();
++                parse_mc(w_m2, src2, r1_b, r2_b, delta, all_mats, all_dofs);
++                const size_t ntot = all_mats.size();
++                if (ntot >= 2 && flirt_can_outer_par(ntot)) {
++                  std::vector<float> costs_out(ntot, 0.0f);
++                  prepare_par_costfn();
++                  #pragma omp parallel for schedule(dynamic, 1)
++                  for (size_t t = 0; t < ntot; ++t) {
++                    tl_par_active = true;
++                    costs_out[t] = measure_cost(all_mats[t], all_dofs[t]);
++                    tl_par_active = false;
++                  }
++                  RowVector rowres(17);
++                  for (size_t t = 0; t < n1; ++t) {
++                    Matrix rsh(1, 16);
++                    reshape(rsh, all_mats[t], 1, 16);
++                    rowres(1) = costs_out[t];
++                    rowres.SubMatrix(1, 1, 2, 17) = rsh;
++                    u_ptr->push_back(rowres);
++                  }
++                  usrcopy(u_ptr, cp_dst, cp_r1, cp_r2);
++                  usrclear(u_ptr);
++                  for (size_t t = n1; t < ntot; ++t) {
++                    Matrix rsh(1, 16);
++                    reshape(rsh, all_mats[t], 1, 16);
++                    rowres(1) = costs_out[t];
++                    rowres.SubMatrix(1, 1, 2, 17) = rsh;
++                    u_ptr->push_back(rowres);
++                  }
++                  i = i_m2;
++                  continue;
++                }
++              }
++            }
++          }
++        }
++      }
++      if (!skip && !globaloptions::get().usrsubset && flirt_max_thr() > 1) {
++        struct BatchOptTask { Matrix mat; int dof; int maxitn; int prio; };
++        struct DeferredMatOp { bool is_clear; MatVecPtr dst; std::vector<string> words; };
++        std::vector<BatchOptTask> batch;
++        std::vector<DeferredMatOp> deferred;
++        std::map<MatVecPtr, MatVec> shadow;
++        size_t committed_def_cnt = 0;
++        unsigned int committed_end_j = i;
++        unsigned int opt_cmds = 0;
++        unsigned int scan_j = i;
++        Matrix delta, perturbmask;
++        bool delta_ready = false;
++        MatVecPtr const u_ptr = &(globaloptions::get().usrmat[0]);
++        while (scan_j < schedulecoms.size()) {
++          std::vector<string> bw;
++          parseline(schedulecoms[scan_j], bw);
++          if (bw.empty() || bw[0][0] == '#') {
++            if (opt_cmds == 0) break;
++            scan_j++;
++            continue;
++          }
++          if (bw[0] == "clear" && bw.size() >= 2 && opt_cmds > 0) {
++            MatVecPtr dst = nullptr; int d1 = 1, d2 = 1;
++            parsematname(bw[1], dst, d1, d2);
++            if (!dst || dst == u_ptr) break;
++            shadow[dst].clear();
++            deferred.push_back({true, dst, {}});
++            scan_j++;
++            continue;
++          }
++          if (bw[0] == "setrow" && bw.size() >= 18 && opt_cmds > 0) {
++            MatVecPtr dst = nullptr; int d1 = 1, d2 = 1;
++            parsematname(bw[1], dst, d1, d2);
++            if (!dst || dst == u_ptr) break;
++            auto it_sh = shadow.find(dst);
++            if (it_sh == shadow.end()) it_sh = shadow.emplace(dst, *dst).first;
++            RowVector currow(17);
++            currow = 0.0;
++            for (unsigned int c = 2; c <= 17; ++c) currow(c) = atof(bw[c].c_str());
++            it_sh->second.push_back(currow);
++            deferred.push_back({false, dst, bw});
++            scan_j++;
++            continue;
++          }
++          if (bw.size() < 5 || bw[0] != "optimise") break;
++          int usrdof = 12, usrmaxitn = 4, r1 = 1, r2 = 999999;
++          MatVecPtr src = nullptr;
++          setscalarvariable(bw[1], usrdof);
++          parsematname(bw[2], src, r1, r2);
++          if (!src || src == u_ptr) break;
++          ColumnVector pert(12); pert = 0.0;
++          bool rel = true;
++          unsigned int wn = 3; float tp = 0.0f;
++          while (wn < bw.size() && bw[wn] != "rel" && bw[wn] != "abs") {
++            setscalarvariable(bw[wn], tp); pert(wn - 2) = tp; wn++;
++          }
++          if (wn < bw.size()) { if (bw[wn] == "abs") rel = false; wn++; }
++          if (wn < bw.size()) setscalarvariable(bw[wn], usrmaxitn);
++          if (!delta_ready) { set_perturbations(delta, perturbmask); delta_ready = true; }
++          const int dof = Min(globaloptions::get().dof, usrdof);
++          auto it_sh = shadow.find(src);
++          const MatVec* src_vec = (it_sh != shadow.end()) ? &(it_sh->second) : src;
++          const unsigned int re = Min(static_cast<unsigned int>(r2), static_cast<unsigned int>(src_vec->size()));
++          for (unsigned int cr = static_cast<unsigned int>(r1); cr <= re; ++cr) {
++            Matrix rsh = (*src_vec)[cr - 1].SubMatrix(1, 1, 2, 17), mat(4, 4);
++            ColumnVector p(12);
++            reshape(mat, rsh, 4, 4);
++            affmat2vector(mat, 12, p);
++            if (rel) p += SP(pert, delta); else p += pert;
++            vector2affine(p, 12, mat);
++            const double sc_p = std::fabs(pert(7)) + std::fabs(pert(8)) + std::fabs(pert(9));
++            const double rot_p = std::fabs(pert(1)) + std::fabs(pert(2)) + std::fabs(pert(3));
++            const double raw_prio = (!rel && sc_p > 0.0) ? (200.0 + sc_p * 1000.0)
++                : ((sc_p > 0.0) ? (150.0 + sc_p * 100.0) : ((rot_p > 0.0) ? 100.0 : 50.0));
++            const int prio = (std::isfinite(raw_prio) && raw_prio >= 0.0)
++                ? static_cast<int>(std::min(raw_prio, 1000000.0)) : 50;
++            batch.push_back({mat, dof, usrmaxitn, prio});
++          }
++          opt_cmds++;
++          committed_end_j = scan_j + 1;
++          committed_def_cnt = deferred.size();
++          scan_j++;
++        }
++        if (opt_cmds > 1 && flirt_can_outer_par(batch.size())) {
++          // Commit only the deferred non-U clear/setrow ops consumed by the batch!
++          for (size_t di = 0; di < committed_def_cnt; ++di) {
++            if (deferred[di].is_clear) usrclear(deferred[di].dst);
++            else usrsetrow(deferred[di].dst, deferred[di].words);
++          }
++          std::vector<float> costs_out(batch.size(), 0.0f);
++          std::vector<size_t> order(batch.size());
++          for (size_t k = 0; k < batch.size(); ++k) order[k] = k;
++          if (flirt23::toggle_lpt_v23() && batch.size() > 1) {
++            // Wave 6 Breakthrough 5A: LPT schedule slowest +/-0.2 scale tasks first!
++            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++              return batch[a].prio > batch[b].prio;
++            });
++          }
++          prepare_par_costfn();
++          #pragma omp parallel for schedule(dynamic, 1)
++          for (size_t k = 0; k < batch.size(); ++k) {
++            const size_t t = order[k];
++            tl_par_active = true;
++            optimise_strategy1(batch[t].mat, costs_out[t], batch[t].dof, batch[t].maxitn);
++            tl_par_active = false;
++          }
++          RowVector rowres(17);
++          for (size_t t = 0; t < batch.size(); ++t) {
++            Matrix rsh(1, 16);
++            reshape(rsh, batch[t].mat, 1, 16);
++            rowres(1) = costs_out[t];
++            rowres.SubMatrix(1, 1, 2, 17) = rsh;
++            globaloptions::get().usrmat[0].push_back(rowres);
++          }
++          i = committed_end_j - 1;
++          continue;
++        }
++      }
+       comline = schedulecoms[i];
+       if (globaloptions::get().verbose>=1) {
+         cout << " >> " << comline << endl;
+@@ -3113,12 +3790,15 @@
+       float oldbasescale = globaloptions::get().basescale;
+       globaloptions::get().basescale = 1.0;
+       // make sure the old images don't get used
++      g_fast_cr.reset();
+       if (globaloptions::get().impair) {
+         delete globaloptions::get().impair;
+         globaloptions::get().impair = NULL;
+       }
+-      FLIRT_read_volume(testvol,globaloptions::get().inputfname);
+-      FLIRT_read_volume(refvol,globaloptions::get().reffname);
++      if (globaloptions::get().outputfname.size() > 0 || globaloptions::get().verbose >= 2) {
++        FLIRT_read_volume(testvol, globaloptions::get().inputfname);
++        FLIRT_read_volume(refvol, globaloptions::get().reffname);
++      }
+       if (globaloptions::get().verbose>=2) {
+         print_volume_info(testvol,"testvol");
+         print_volume_info(refvol,"refvol");

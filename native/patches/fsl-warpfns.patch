@@ -1,0 +1,1653 @@
+--- a/warpfns.h
++++ b/warpfns.h
+@@ -81,6 +81,17 @@
+ #include <iostream>
+ #include <vector>
+ #include <thread>
++#include <algorithm>
++#include <cstdlib>
++#include <cmath>
++#include <cstring>
++#include <type_traits>
++#if defined(__AVX512F__) || defined(__AVX2__)
++#include <immintrin.h>
++#endif
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ #include "armawrap/newmat.h"
+ #include "NewNifti/NewNifti.h"
+@@ -913,33 +924,58 @@
+     }
+   }
+   else { // We have displacements in at least one direction
+-    if (!useiT) { // If the final space is the same as that of the displacement field
+-      for (unsigned int i=0; i<nthr._n-1; i++) {
+-        threads[i] = std::thread(
+-          RGT_UTILS::displacements_no_iT<T>,
+-          nrows[i],nrows[i+1],std::ref(f),std::ref(slices),std::ref(iA),
+-          std::ref(d),std::ref(defdir),std::ref(iM),std::ref(derivdir),
+-          std::ref(fext),std::ref(dext),std::ref(out),std::ref(deriv),valid);
++    if (!useiT) { // Race-free OpenMP contiguous j-slab displacements_no_iT (Astra hardened)
++      int use_omp_t = static_cast<int>(nthr._n);
++#ifdef _OPENMP
++      const char* auto_env = std::getenv("WARPFNS_OMP_AUTO");
++      if (use_omp_t <= 1 && auto_env && std::strcmp(auto_env, "1") == 0) {
++        use_omp_t = std::max(1, omp_get_max_threads());
+       }
+-      RGT_UTILS::displacements_no_iT(
+-        nrows[nthr._n-1],nrows[nthr._n],f,slices,iA,
+-        d,defdir,iM,derivdir,fext,dext,out,deriv,valid);
++#endif
++      const int ox_chk = out.xsize(), oy_chk = out.ysize(), oz_chk = out.zsize();
++      const bool all_slices_ok = std::all_of(slices.begin(), slices.end(), [&](unsigned int s) { return static_cast<int>(s) >= 0 && static_cast<int>(s) < oz_chk; });
++      const bool fast_ptr_safe = all_slices_ok &&
++          (d.xsize() == ox_chk && d.ysize() == oy_chk && d.zsize() == oz_chk && defdir.size() == 3 &&
++           defdir[0] == 0 && defdir[1] == 1 && defdir[2] == 2 &&
++           (valid == nullptr || (valid->xsize() == ox_chk && valid->ysize() == oy_chk && valid->zsize() == oz_chk)) &&
++           (derivdir.size() == 0 || (derivdir.size() == 3 && derivdir[0] == 0 && derivdir[1] == 1 && derivdir[2] == 2 &&
++                                     deriv.xsize() == ox_chk && deriv.ysize() == oy_chk && deriv.zsize() == oz_chk && deriv.tsize() >= 3)));
++      if (!fast_ptr_safe) use_omp_t = 1;
++      // Pre-invalidate output spline flags & prewarm input spline coefficients serially before entering OpenMP!
++      if (use_omp_t > 1) {
++        (void)out.nsfbegin();
++        if (valid != nullptr) (void)valid->nsfbegin();
++        if (derivdir.size() == 3) (void)deriv.nsfbegin();
++        if (f.getinterpolationmethod() == NEWIMAGE::spline) { (void)f.interpolate(0.0f, 0.0f, 0.0f, fext); }
++      }
++      const unsigned int ny_tot = static_cast<unsigned int>(oy_chk);
++      #pragma omp parallel num_threads(use_omp_t) if (use_omp_t > 1)
++      {
++        auto local_fext = fext;
++        auto local_dext = dext;
++        const int tid = omp_get_thread_num();
++        const int nt = omp_get_num_threads();
++        const unsigned int j0 = (ny_tot * static_cast<unsigned int>(tid)) / static_cast<unsigned int>(nt);
++        const unsigned int j1 = (ny_tot * static_cast<unsigned int>(tid + 1)) / static_cast<unsigned int>(nt);
++        if (j0 < j1) {
++          RGT_UTILS::displacements_no_iT<T>(
++            j0, j1, f, slices, iA, d, defdir, iM, derivdir,
++            local_fext, local_dext, out, deriv, valid);
++        }
++      }
+     }
+-    else { // If the final space is not the same as that of the displacement field
+-      for (unsigned int i=0; i<nthr._n-1; i++) {
+-        threads[i] = std::thread(
+-          RGT_UTILS::displacements_with_iT<T>,
+-          nrows[i],nrows[i+1],std::ref(f),std::ref(slices),std::ref(iT),
+-          std::ref(iA),std::ref(d),std::ref(defdir),std::ref(iM),
+-          std::ref(derivdir),std::ref(fext),std::ref(dext),std::ref(out),
+-          std::ref(deriv),valid);
++    else { // Race-free displacements_with_iT (serial when fallback mutable operator() is used)
++      const unsigned int ny_tot = static_cast<unsigned int>(out.ysize());
++      if (ny_tot > 0) {
++        auto local_fext = fext;
++        auto local_dext = dext;
++        RGT_UTILS::displacements_with_iT<T>(
++          0, ny_tot, f, slices, iT, iA, d, defdir, iM,
++          derivdir, local_fext, local_dext, out, deriv, valid);
+       }
+-      RGT_UTILS::displacements_with_iT(
+-        nrows[nthr._n-1],nrows[nthr._n],f,slices,
+-        iT,iA,d,defdir,iM,derivdir,fext,dext,out,deriv,valid);
+     }
+   }
+-  std::for_each(threads.begin(),threads.end(),std::mem_fn(&std::thread::join)); // Join the threads
++  for (auto& th : threads) { if (th.joinable()) th.join(); } // Join the threads
+ 
+   // Make sure that the s/qform of the output volume (and derivs if calculated) is set sensibly
+   RGT_UTILS::set_sqform(f,d,defdir,iA,TT,M,out,deriv);
+@@ -1629,34 +1665,291 @@
+   float M21=M(2,1), M22=M(2,2), M23=M(2,3), M24=M(2,4);
+   float M31=M(3,1), M32=M(3,2), M33=M(3,3), M34=M(3,4);
+ 
++  const int ox = out.xsize(), oy = out.ysize(), oz = out.zsize();
++  const bool fast_d = (d.xsize() == ox && d.ysize() == oy && d.zsize() == oz && defdir.size() == 3 &&
++                       defdir[0] == 0 && defdir[1] == 1 && defdir[2] == 2 &&
++                       (valid == nullptr || (valid->xsize() == ox && valid->ysize() == oy && valid->zsize() == oz)));
++  const size_t plane = size_t(ox) * oy;
++  const size_t vol3 = plane * oz;
++  const float* dp = fast_d ? d.fbegin() : nullptr;
++  T* op = fast_d ? const_cast<T*>(out.fbegin()) : nullptr;
++  char* vp = (fast_d && valid != nullptr) ? const_cast<char*>(valid->fbegin()) : nullptr;
++  const bool fast_deriv3 = fast_d && (derivdir.size() == 3 && derivdir[0] == 0 && derivdir[1] == 1 && derivdir[2] == 2 &&
++                                      deriv.xsize() == ox && deriv.ysize() == oy && deriv.zsize() == oz && deriv.tsize() >= 3);
++  T* deriv_p = fast_deriv3 ? const_cast<T*>(deriv.fbegin()) : nullptr;
++  const bool tri_simd_ok = fast_d && std::is_same<T, float>::value &&
++                           (f.getinterpolationmethod() == NEWIMAGE::trilinear) && (f.tsize() == 1) &&
++                           (f.xsize() >= 2 && f.ysize() >= 2 && f.zsize() >= 2) &&
++                           (derivdir.size() == 0 || fast_deriv3);
++  const int64_t fx_sz = f.xsize(), fy_sz = f.ysize(), fz_sz = f.zsize();
++  const int64_t fplane = fx_sz * fy_sz;
++  const T* fp_raw = tri_simd_ok ? f.fbegin() : nullptr;
++  const float fx_lim = static_cast<float>(fx_sz - 1);
++  const float fy_lim = static_cast<float>(fy_sz - 1);
++  const float fz_lim = static_cast<float>(fz_sz - 1);
++  const bool ext_zero_ok = (fext.method(f) == NEWIMAGE::zeropad) ||
++                           (fext.method(f) == NEWIMAGE::constpad && fext.padvalue(f) == static_cast<T>(0));
++  const bool ext_invalid_ok = (!fext.xvalid(f) && !fext.yvalid(f) && !fext.zvalid(f));
+   float x[3], xx[3];
+   for (unsigned int si=0; si<slices.size(); si++) {
+-    int k = static_cast<int>(slices[si]);
++    const int k = static_cast<int>(slices[si]);
++    const bool k_ok = (k >= 0 && k < oz);
+     for (int j=static_cast<int>(first_j); j<static_cast<int>(last_j); j++) {
+-      for (int i=0; i<out.xsize(); i++) {
++      const bool use_fast = fast_d && k_ok && (j >= 0 && j < oy);
++      const size_t row_off = use_fast ? (size_t(k) * plane + size_t(j) * ox) : 0;
++      const float* d0 = use_fast ? (dp + row_off) : nullptr;
++      const float* d1 = use_fast ? (dp + vol3 + row_off) : nullptr;
++      const float* d2 = use_fast ? (dp + 2 * vol3 + row_off) : nullptr;
++      T* orow = use_fast ? (op + row_off) : nullptr;
++      char* vrow = (use_fast && vp) ? (vp + row_off) : nullptr;
++      int i = 0;
++#if defined(__AVX512F__)
++      if constexpr (std::is_same_v<T, float>) {
++        if (use_fast && tri_simd_ok) {
++          const float* fp = fp_raw;
++          const __m256 v_a11 = _mm256_set1_ps(A11), v_a21 = _mm256_set1_ps(A21), v_a31 = _mm256_set1_ps(A31);
++          const __m256 v_ja12 = _mm256_set1_ps(j * A12), v_ka13 = _mm256_set1_ps(k * A13), v_a14 = _mm256_set1_ps(A14);
++          const __m256 v_ja22 = _mm256_set1_ps(j * A22), v_ka23 = _mm256_set1_ps(k * A23), v_a24 = _mm256_set1_ps(A24);
++          const __m256 v_ja32 = _mm256_set1_ps(j * A32), v_ka33 = _mm256_set1_ps(k * A33), v_a34 = _mm256_set1_ps(A34);
++          const __m256 v_m11 = _mm256_set1_ps(M11), v_m12 = _mm256_set1_ps(M12), v_m13 = _mm256_set1_ps(M13), v_m14 = _mm256_set1_ps(M14);
++          const __m256 v_m21 = _mm256_set1_ps(M21), v_m22 = _mm256_set1_ps(M22), v_m23 = _mm256_set1_ps(M23), v_m24 = _mm256_set1_ps(M24);
++          const __m256 v_m31 = _mm256_set1_ps(M31), v_m32 = _mm256_set1_ps(M32), v_m33 = _mm256_set1_ps(M33), v_m34 = _mm256_set1_ps(M34);
++          const __m256 v_zero = _mm256_setzero_ps();
++          const __m256 v_fxlim = _mm256_set1_ps(fx_lim), v_fylim = _mm256_set1_ps(fy_lim), v_fzlim = _mm256_set1_ps(fz_lim);
++          const __m512d v_one64 = _mm512_set1_pd(1.0);
++          static const bool d5_mixed_on = []() {
++            const char* e = std::getenv("WARPFNS_D5_MIXED_V23");
++            return !(e && std::strcmp(e, "0") == 0);
++          }();
++          auto eval_in_scalar = [&](float sx0, float sx1, float sx2, int out_i) {
++            const float flx = std::floor(sx0), fly = std::floor(sx1), flz = std::floor(sx2);
++            const int64_t ix = static_cast<int64_t>(flx), iy = static_cast<int64_t>(fly), iz = static_cast<int64_t>(flz);
++            const float* q0 = fp + iz * fplane + iy * fx_sz + ix;
++            const float* q1 = q0 + fplane;
++            const float v000 = q0[0], v100 = q0[1], v010 = q0[fx_sz], v110 = q0[fx_sz + 1];
++            const float v001 = q1[0], v101 = q1[1], v011 = q1[fx_sz], v111 = q1[fx_sz + 1];
++            const float dx = sx0 - flx, dy = sx1 - fly, dz = sx2 - flz;
++            if (derivdir.size() == 0) {
++              const float t1 = (v100 - v000) * dx + v000;
++              const float t2 = (v101 - v001) * dx + v001;
++              const float t3 = (v110 - v010) * dx + v010;
++              const float t4 = (v111 - v011) * dx + v011;
++              const float t5 = (t3 - t1) * dy + t1;
++              const float t6 = (t4 - t2) * dy + t2;
++              orow[out_i] = (t6 - t5) * dz + t5;
++            } else {
++              const float onemdz = static_cast<float>(1.0 - double(dz));
++              const float onemdy = static_cast<float>(1.0 - double(dy));
++              const double onemdx64 = 1.0 - double(dx);
++              const float t11 = onemdz * v000 + dz * v001;
++              const float t12 = onemdz * v010 + dz * v011;
++              const float t13 = onemdz * v100 + dz * v101;
++              const float t14 = onemdz * v110 + dz * v111;
++              const float dfdx = onemdy * (t13 - t11) + dy * (t14 - t12);
++              const float dfdy = static_cast<float>(onemdx64 * double(t12 - t11) + double(dx * (t14 - t13)));
++              const float s11 = onemdy * v000 + dy * v010;
++              const float s12 = onemdy * v001 + dy * v011;
++              const float s13 = onemdy * v100 + dy * v110;
++              const float s14 = onemdy * v101 + dy * v111;
++              const float t21 = static_cast<float>(onemdx64 * double(s11) + double(dx * s13));
++              const float t22 = static_cast<float>(onemdx64 * double(s12) + double(dx * s14));
++              const float dfdz = t22 - t21;
++              orow[out_i] = onemdz * t21 + dz * t22;
++              deriv_p[row_off + out_i] = dfdx;
++              deriv_p[vol3 + row_off + out_i] = dfdy;
++              deriv_p[2 * vol3 + row_off + out_i] = dfdz;
++            }
++          };
++          const __m256 v_step07 = _mm256_setr_ps(0.f, 1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f);
++          for (; i + 8 <= ox; i += 8) {
++            const __m256 vi = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(i)), v_step07);
++            __m256 vx0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vi, v_a11), v_ja12), v_ka13), v_a14);
++            __m256 vx1 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vi, v_a21), v_ja22), v_ka23), v_a24);
++            __m256 vx2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vi, v_a31), v_ja32), v_ka33), v_a34);
++            vx0 = _mm256_add_ps(vx0, _mm256_loadu_ps(d0 + i));
++            vx1 = _mm256_add_ps(vx1, _mm256_loadu_ps(d1 + i));
++            vx2 = _mm256_add_ps(vx2, _mm256_loadu_ps(d2 + i));
++            const __m256 vxx0 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vx0, v_m11), _mm256_mul_ps(vx1, v_m12)), _mm256_mul_ps(vx2, v_m13)), v_m14);
++            const __m256 vxx1 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vx0, v_m21), _mm256_mul_ps(vx1, v_m22)), _mm256_mul_ps(vx2, v_m23)), v_m24);
++            const __m256 vxx2 = _mm256_add_ps(_mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(vx0, v_m31), _mm256_mul_ps(vx1, v_m32)), _mm256_mul_ps(vx2, v_m33)), v_m34);
++            const __m256 in_x = _mm256_and_ps(_mm256_cmp_ps(vxx0, v_zero, _CMP_GE_OQ), _mm256_cmp_ps(vxx0, v_fxlim, _CMP_LT_OQ));
++            const __m256 in_y = _mm256_and_ps(_mm256_cmp_ps(vxx1, v_zero, _CMP_GE_OQ), _mm256_cmp_ps(vxx1, v_fylim, _CMP_LT_OQ));
++            const __m256 in_z = _mm256_and_ps(_mm256_cmp_ps(vxx2, v_zero, _CMP_GE_OQ), _mm256_cmp_ps(vxx2, v_fzlim, _CMP_LT_OQ));
++            const int in_mask = _mm256_movemask_ps(_mm256_and_ps(_mm256_and_ps(in_x, in_y), in_z));
++            if (in_mask == 0xFF) {
++              const __m256 vflx = _mm256_floor_ps(vxx0), vfly = _mm256_floor_ps(vxx1), vflz = _mm256_floor_ps(vxx2);
++              const __m256i vix = _mm256_cvttps_epi32(vflx), viy = _mm256_cvttps_epi32(vfly), viz = _mm256_cvttps_epi32(vflz);
++              alignas(32) int ixa[8], iya[8], iza[8];
++              _mm256_store_si256(reinterpret_cast<__m256i*>(ixa), vix);
++              _mm256_store_si256(reinterpret_cast<__m256i*>(iya), viy);
++              _mm256_store_si256(reinterpret_cast<__m256i*>(iza), viz);
++              alignas(32) float a000[8], a001[8], a010[8], a011[8], a100[8], a101[8], a110[8], a111[8];
++              for (int l = 0; l < 8; ++l) {
++                const float* q0 = fp + int64_t(iza[l]) * fplane + int64_t(iya[l]) * fx_sz + ixa[l];
++                const float* q1 = q0 + fplane;
++                a000[l] = q0[0];      a100[l] = q0[1];
++                a010[l] = q0[fx_sz];  a110[l] = q0[fx_sz + 1];
++                a001[l] = q1[0];      a101[l] = q1[1];
++                a011[l] = q1[fx_sz];  a111[l] = q1[fx_sz + 1];
++              }
++              const __m256 vdx = _mm256_sub_ps(vxx0, vflx), vdy = _mm256_sub_ps(vxx1, vfly), vdz = _mm256_sub_ps(vxx2, vflz);
++              const __m256 v000 = _mm256_load_ps(a000), v001 = _mm256_load_ps(a001);
++              const __m256 v010 = _mm256_load_ps(a010), v011 = _mm256_load_ps(a011);
++              const __m256 v100 = _mm256_load_ps(a100), v101 = _mm256_load_ps(a101);
++              const __m256 v110 = _mm256_load_ps(a110), v111 = _mm256_load_ps(a111);
++              if (derivdir.size() == 0) {
++                const __m256 t1 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v100, v000), vdx), v000);
++                const __m256 t2 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v101, v001), vdx), v001);
++                const __m256 t3 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v110, v010), vdx), v010);
++                const __m256 t4 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(v111, v011), vdx), v011);
++                const __m256 t5 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(t3, t1), vdy), t1);
++                const __m256 t6 = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(t4, t2), vdy), t2);
++                const __m256 vr = _mm256_add_ps(_mm256_mul_ps(_mm256_sub_ps(t6, t5), vdz), t5);
++                _mm256_storeu_ps(orow + i, vr);
++              } else {
++                // Exact newimage.cc:821-836 mixed float32/float64 interp3partial (0 FMAs!)
++                const __m256 onemdz = _mm512_cvtpd_ps(_mm512_sub_pd(v_one64, _mm512_cvtps_pd(vdz)));
++                const __m256 onemdy = _mm512_cvtpd_ps(_mm512_sub_pd(v_one64, _mm512_cvtps_pd(vdy)));
++                const __m512d onemdx64 = _mm512_sub_pd(v_one64, _mm512_cvtps_pd(vdx));
++                const __m256 t11 = _mm256_add_ps(_mm256_mul_ps(onemdz, v000), _mm256_mul_ps(vdz, v001));
++                const __m256 t12 = _mm256_add_ps(_mm256_mul_ps(onemdz, v010), _mm256_mul_ps(vdz, v011));
++                const __m256 t13 = _mm256_add_ps(_mm256_mul_ps(onemdz, v100), _mm256_mul_ps(vdz, v101));
++                const __m256 t14 = _mm256_add_ps(_mm256_mul_ps(onemdz, v110), _mm256_mul_ps(vdz, v111));
++                const __m256 dfdx = _mm256_add_ps(_mm256_mul_ps(onemdy, _mm256_sub_ps(t13, t11)), _mm256_mul_ps(vdy, _mm256_sub_ps(t14, t12)));
++                const __m256 dfdy = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_mul_pd(onemdx64, _mm512_cvtps_pd(_mm256_sub_ps(t12, t11))), _mm512_cvtps_pd(_mm256_mul_ps(vdx, _mm256_sub_ps(t14, t13)))));
++                const __m256 s11 = _mm256_add_ps(_mm256_mul_ps(onemdy, v000), _mm256_mul_ps(vdy, v010));
++                const __m256 s12 = _mm256_add_ps(_mm256_mul_ps(onemdy, v001), _mm256_mul_ps(vdy, v011));
++                const __m256 s13 = _mm256_add_ps(_mm256_mul_ps(onemdy, v100), _mm256_mul_ps(vdy, v110));
++                const __m256 s14 = _mm256_add_ps(_mm256_mul_ps(onemdy, v101), _mm256_mul_ps(vdy, v111));
++                const __m256 t21 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_mul_pd(onemdx64, _mm512_cvtps_pd(s11)), _mm512_cvtps_pd(_mm256_mul_ps(vdx, s13))));
++                const __m256 t22 = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_mul_pd(onemdx64, _mm512_cvtps_pd(s12)), _mm512_cvtps_pd(_mm256_mul_ps(vdx, s14))));
++                const __m256 dfdz = _mm256_sub_ps(t22, t21);
++                const __m256 val = _mm256_add_ps(_mm256_mul_ps(onemdz, t21), _mm256_mul_ps(vdz, t22));
++                _mm256_storeu_ps(orow + i, val);
++                _mm256_storeu_ps(deriv_p + row_off + i, dfdx);
++                _mm256_storeu_ps(deriv_p + vol3 + row_off + i, dfdy);
++                _mm256_storeu_ps(deriv_p + 2 * vol3 + row_off + i, dfdz);
++              }
++              if (vrow) { std::memset(vrow + i, 1, 8); }
++              continue;
++            }
++            if (ext_zero_ok) {
++              const __m256 v_neg1 = _mm256_set1_ps(-1.0f);
++              const __m256 v_fxs = _mm256_set1_ps(static_cast<float>(fx_sz));
++              const __m256 v_fys = _mm256_set1_ps(static_cast<float>(fy_sz));
++              const __m256 v_fzs = _mm256_set1_ps(static_cast<float>(fz_sz));
++              const __m256 out_x = _mm256_or_ps(_mm256_cmp_ps(vxx0, v_neg1, _CMP_LT_OQ), _mm256_cmp_ps(vxx0, v_fxs, _CMP_GT_OQ));
++              const __m256 out_y = _mm256_or_ps(_mm256_cmp_ps(vxx1, v_neg1, _CMP_LT_OQ), _mm256_cmp_ps(vxx1, v_fys, _CMP_GT_OQ));
++              const __m256 out_z = _mm256_or_ps(_mm256_cmp_ps(vxx2, v_neg1, _CMP_LT_OQ), _mm256_cmp_ps(vxx2, v_fzs, _CMP_GT_OQ));
++              const int ext_mask = _mm256_movemask_ps(_mm256_or_ps(_mm256_or_ps(out_x, out_y), out_z));
++              if (ext_mask == 0xFF) {
++                _mm256_storeu_ps(orow + i, v_zero);
++                if (derivdir.size() != 0) {
++                  _mm256_storeu_ps(deriv_p + row_off + i, v_zero);
++                  _mm256_storeu_ps(deriv_p + vol3 + row_off + i, v_zero);
++                  _mm256_storeu_ps(deriv_p + 2 * vol3 + row_off + i, v_zero);
++                }
++                if (vrow) {
++                  if (ext_invalid_ok) {
++                    std::memset(vrow + i, 0, 8);
++                  } else {
++                    alignas(32) float xx0a[8], xx1a[8], xx2a[8];
++                    _mm256_store_ps(xx0a, vxx0); _mm256_store_ps(xx1a, vxx1); _mm256_store_ps(xx2a, vxx2);
++                    for (int l = 0; l < 8; ++l) vrow[i + l] = static_cast<char>(f.valid(xx0a[l], xx1a[l], xx2a[l], 1e-8, fext));
++                  }
++                }
++                continue;
++              }
++              alignas(32) float xx0a[8], xx1a[8], xx2a[8];
++              _mm256_store_ps(xx0a, vxx0); _mm256_store_ps(xx1a, vxx1); _mm256_store_ps(xx2a, vxx2);
++              for (int l = 0; l < 8; ++l) {
++                if (ext_mask & (1 << l)) {
++                  orow[i + l] = 0.0f;
++                  if (derivdir.size() != 0) {
++                    deriv_p[row_off + i + l] = 0.0f;
++                    deriv_p[vol3 + row_off + i + l] = 0.0f;
++                    deriv_p[2 * vol3 + row_off + i + l] = 0.0f;
++                  }
++                  if (vrow) vrow[i + l] = ext_invalid_ok ? 0 : static_cast<char>(f.valid(xx0a[l], xx1a[l], xx2a[l], 1e-8, fext));
++                } else if (d5_mixed_on && (in_mask & (1 << l))) {
++                  eval_in_scalar(xx0a[l], xx1a[l], xx2a[l], i + l);
++                  if (vrow) vrow[i + l] = 1;
++                } else {
++                  if (derivdir.size() == 0) {
++                    orow[i + l] = f.interpolate(xx0a[l], xx1a[l], xx2a[l], fext);
++                  } else {
++                    float tmp[3];
++                    orow[i + l] = f.interp3partial(xx0a[l], xx1a[l], xx2a[l], &tmp[0], &tmp[1], &tmp[2], fext);
++                    deriv_p[row_off + i + l] = tmp[0];
++                    deriv_p[vol3 + row_off + i + l] = tmp[1];
++                    deriv_p[2 * vol3 + row_off + i + l] = tmp[2];
++                  }
++                  if (vrow) vrow[i + l] = (in_mask & (1 << l)) ? 1 : static_cast<char>(f.valid(xx0a[l], xx1a[l], xx2a[l], 1e-8, fext));
++                }
++              }
++              continue;
++            }
++            // Non-zero pad fallback (inline direct-pointer for strictly in_mask lanes!)
++            alignas(32) float xx0a[8], xx1a[8], xx2a[8];
++            _mm256_store_ps(xx0a, vxx0); _mm256_store_ps(xx1a, vxx1); _mm256_store_ps(xx2a, vxx2);
++            for (int l = 0; l < 8; ++l) {
++              if (d5_mixed_on && (in_mask & (1 << l))) {
++                eval_in_scalar(xx0a[l], xx1a[l], xx2a[l], i + l);
++                if (vrow) vrow[i + l] = 1;
++              } else {
++                if (derivdir.size() == 0) {
++                  orow[i + l] = f.interpolate(xx0a[l], xx1a[l], xx2a[l], fext);
++                } else {
++                  float tmp[3];
++                  orow[i + l] = f.interp3partial(xx0a[l], xx1a[l], xx2a[l], &tmp[0], &tmp[1], &tmp[2], fext);
++                  deriv_p[row_off + i + l] = tmp[0];
++                  deriv_p[vol3 + row_off + i + l] = tmp[1];
++                  deriv_p[2 * vol3 + row_off + i + l] = tmp[2];
++                }
++                if (vrow) vrow[i + l] = static_cast<char>(f.valid(xx0a[l], xx1a[l], xx2a[l], 1e-8, fext));
++              }
++            }
++          }
++        }
++      }
++#endif
++      for (; i<ox; i++) {
+         x[0] = i*A11 + j*A12 + k*A13 + A14;
+         x[1] = i*A21 + j*A22 + k*A23 + A24;
+         x[2] = i*A31 + j*A32 + k*A33 + A34;
+-        for (unsigned int di=0; di<defdir.size(); di++)
+-          x[defdir[di]] += d(i,j,k,di,dext);
++        if (use_fast) {
++          x[0] += d0[i]; x[1] += d1[i]; x[2] += d2[i];
++        } else {
++          for (unsigned int di=0; di<defdir.size(); di++)
++            x[defdir[di]] += d(i,j,k,di,dext);
++        }
+         xx[0] = x[0]*M11 + x[1]*M12 + x[2]*M13 + M14;
+         xx[1] = x[0]*M21 + x[1]*M22 + x[2]*M23 + M24;
+         xx[2] = x[0]*M31 + x[1]*M32 + x[2]*M33 + M34;
+-        if (derivdir.size() == 0)
+-          out(i,j,k) = static_cast<T>(f.interpolate(xx[0],xx[1],xx[2],fext));
+-        else if (derivdir.size() == 1) {
++        if (derivdir.size() == 0) {
++          const T val = static_cast<T>(f.interpolate(xx[0],xx[1],xx[2],fext));
++          if (use_fast) orow[i] = val; else out(i,j,k) = val;
++        } else if (derivdir.size() == 1) {
+           float tmp;
+-          out(i,j,k) = static_cast<T>(f.interp1partial(xx[0],xx[1],xx[2],derivdir[0],&tmp,fext));
++          const T val = static_cast<T>(f.interp1partial(xx[0],xx[1],xx[2],derivdir[0],&tmp,fext));
++          if (use_fast) orow[i] = val; else out(i,j,k) = val;
+           deriv(i,j,k,0) = static_cast<T>(tmp);
+-        }
+-        else {
++        } else {
+           float tmp[3];
+-          out(i,j,k) = static_cast<T>(f.interp3partial(xx[0],xx[1],xx[2],&tmp[0],&tmp[1],&tmp[2],fext));
+-          for (unsigned int di=0; di<derivdir.size(); di++)
+-            deriv(i,j,k,di) = tmp[derivdir[di]];
++          const T val = static_cast<T>(f.interp3partial(xx[0],xx[1],xx[2],&tmp[0],&tmp[1],&tmp[2],fext));
++          if (use_fast && fast_deriv3) {
++            orow[i] = val;
++            deriv_p[row_off + i] = static_cast<T>(tmp[0]);
++            deriv_p[vol3 + row_off + i] = static_cast<T>(tmp[1]);
++            deriv_p[2 * vol3 + row_off + i] = static_cast<T>(tmp[2]);
++          } else {
++            out(i,j,k) = val;
++            for (unsigned int di=0; di<derivdir.size(); di++) deriv(i,j,k,di) = tmp[derivdir[di]];
++          }
+         }
+         if (valid != nullptr) {
+-          (*valid)(i,j,k) = static_cast<char>(f.valid(xx[0], xx[1], xx[2], 1e-8, fext));
++          const char vflag = static_cast<char>(f.valid(xx[0], xx[1], xx[2], 1e-8, fext));
++          if (vrow) vrow[i] = vflag; else (*valid)(i,j,k) = vflag;
+         }
+       }
+     }
+--- a/warpfns.cc
++++ b/warpfns.cc
+@@ -87,11 +87,51 @@
+ #include "basisfield/dctfield.h"
+ #include "utils/threading.h"
+ #include "warpfns.h"
++#include "ordered_fft_omp.h"
++#include "warpfns_v21_helpers.hpp"
++#include <cfenv>
++#include <chrono>
++#include <cstdint>
++#include <cstring>
++#include <fstream>
++#include <vector>
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ using namespace std;
+ using namespace NEWMAT;
+ using namespace MISCMATHS;
+ 
++
++namespace {
++struct TopoProf {
++  double grad_calc_s = 0, jac_check_s = 0, limit_grad_s = 0, fft3_s = 0, fourier_loop_s = 0, ifft3_s = 0;
++  long long topo_iters = 0, fft3_calls = 0, ifft3_calls = 0, jac_calls = 0, total_viols = 0, total_corners = 0;
++  ~TopoProf() { flush(); }
++  void flush() {
++    if (const char* p = std::getenv("WARPFNS_PROFILE_JSON")) {
++      std::ofstream out(p);
++      out << "{\n"
++          << "  \"topo_iters\": " << topo_iters << ",\n"
++          << "  \"jac_calls\": " << jac_calls << ",\n"
++          << "  \"total_viols\": " << total_viols << ",\n"
++          << "  \"total_corners\": " << total_corners << ",\n"
++          << "  \"grad_calc_s\": " << grad_calc_s << ",\n"
++          << "  \"jac_check_s\": " << jac_check_s << ",\n"
++          << "  \"limit_grad_s\": " << limit_grad_s << ",\n"
++          << "  \"fft3_s\": " << fft3_s << ",\n"
++          << "  \"fft3_calls\": " << fft3_calls << ",\n"
++          << "  \"fourier_loop_s\": " << fourier_loop_s << ",\n"
++          << "  \"ifft3_s\": " << ifft3_s << ",\n"
++          << "  \"ifft3_calls\": " << ifft3_calls << "\n}\n";
++    }
++  }
++};
++inline TopoProf& topo_prof() { static TopoProf tp; return tp; }
++struct JacViol { int x, y, z, jacnum; };
++}
++
+ namespace NEWIMAGE {
+ 
+ ////////////////////////////////////////////////////////////////////////////
+@@ -188,29 +228,56 @@
+   int convertwarp_rel2abs(volume4D<float>&       warpvol,
+                           Utilities::NoOfThreads nthr)
+   {
+-    auto do_convertwarp = [&](std::tuple<int64_t, int64_t, int64_t> xyz) {
+-      // conversion is: w(x) = x + u(x)  (all in mm)
+-      auto [x, y, z] = xyz;
+-      warpvol(x,y,z,0) += x*warpvol.xdim();
+-      warpvol(x,y,z,1) += y*warpvol.ydim();
+-      warpvol(x,y,z,2) += z*warpvol.zdim();
+-    };
+-    Utilities::parfor(nthr, do_convertwarp, warpvol.vbegin(), warpvol.vend());
++    (void)nthr;
++    const int nx = warpvol.xsize(), ny = warpvol.ysize(), nz = warpvol.zsize();
++    const float dx = warpvol.xdim(), dy = warpvol.ydim(), dz = warpvol.zdim();
++    const int64_t plane = int64_t(nx) * ny, volsz = plane * nz;
++    float* w0 = warpvol.nsfbegin();
++    float* w1 = w0 + volsz;
++    float* w2 = w0 + 2 * volsz;
++    #pragma omp parallel for collapse(2) schedule(static)
++    for (int z = 0; z < nz; ++z) {
++      for (int y = 0; y < ny; ++y) {
++        const float ydy = y * dy, zdz = z * dz;
++        const int64_t row = z * plane + int64_t(y) * nx;
++        float* r0 = w0 + row;
++        float* r1 = w1 + row;
++        float* r2 = w2 + row;
++        for (int x = 0; x < nx; ++x) {
++          r0[x] += x * dx;
++          r1[x] += ydy;
++          r2[x] += zdz;
++        }
++      }
++    }
+     return 0;
+   }
+ 
+   int convertwarp_abs2rel(volume4D<float>&       warpvol,
+                           Utilities::NoOfThreads nthr)
+   {
+-    auto do_convertwarp = [&](std::tuple<int64_t, int64_t, int64_t> xyz) {
+-
+-      // conversion is: w(x) = x - u(x)  (all in mm)
+-      auto [x, y, z] = xyz;
+-      warpvol(x,y,z,0) -= x*warpvol.xdim();
+-      warpvol(x,y,z,1) -= y*warpvol.ydim();
+-      warpvol(x,y,z,2) -= z*warpvol.zdim();
+-    };
+-    Utilities::parfor(nthr, do_convertwarp, warpvol.vbegin(), warpvol.vend());
++    (void)nthr;
++    const int nx = warpvol.xsize(), ny = warpvol.ysize(), nz = warpvol.zsize();
++    const float dx = warpvol.xdim(), dy = warpvol.ydim(), dz = warpvol.zdim();
++    const int64_t plane = int64_t(nx) * ny, volsz = plane * nz;
++    float* w0 = warpvol.nsfbegin();
++    float* w1 = w0 + volsz;
++    float* w2 = w0 + 2 * volsz;
++    #pragma omp parallel for collapse(2) schedule(static)
++    for (int z = 0; z < nz; ++z) {
++      for (int y = 0; y < ny; ++y) {
++        const float ydy = y * dy, zdz = z * dz;
++        const int64_t row = z * plane + int64_t(y) * nx;
++        float* r0 = w0 + row;
++        float* r1 = w1 + row;
++        float* r2 = w2 + row;
++        for (int x = 0; x < nx; ++x) {
++          r0[x] -= x * dx;
++          r1[x] -= ydy;
++          r2[x] -= zdz;
++        }
++      }
++    }
+     return 0;
+   }
+ 
+@@ -406,146 +473,192 @@
+ 
+   // topology preservation code
+ 
++  static void jacobian_check_sparse(const volume4D<float>& warp, float minJ, float maxJ,
++                                    ColumnVector& jacobian_stats, std::vector<JacViol>& viols)
++  {
++    if (jacobian_stats.Nrows()!=4) { jacobian_stats.ReSize(4); }
++    jacobian_stats = 0.0;
++    jacobian_stats(1)=1.0; jacobian_stats(2)=1.0;
++    viols.clear();
++    const int nx = warp.xsize(), ny = warp.ysize(), nz = warp.zsize();
++    const int64_t plane = int64_t(nx) * ny;
++    const int64_t volsz = plane * nz;
++    const float* w0 = warp.fbegin();
++    const float* w1 = w0 + volsz;
++    const float* w2 = w0 + 2 * volsz;
++    const float volscale = 1.0/(warp.xdim() * warp.ydim() * warp.zdim());
++    double g_min = 1.0, g_max = 1.0;
++    long long g_lo = 0, g_hi = 0;
++
++    int nthr = 1;
++#ifdef _OPENMP
++    nthr = omp_get_max_threads();
++#endif
++    int actual_thr = 1;
++    std::vector<std::vector<JacViol>> local_viols(static_cast<size_t>(nthr));
++
++    #pragma omp parallel num_threads(nthr) reduction(min:g_min) reduction(max:g_max) reduction(+:g_lo,g_hi)
++    {
++      const int tid =
++#ifdef _OPENMP
++        omp_get_thread_num();
++#else
++        0;
++#endif
++      const int team_n =
++#ifdef _OPENMP
++        omp_get_num_threads();
++#else
++        1;
++#endif
++      if (tid == 0) actual_thr = team_n;
++      auto& lv = local_viols[static_cast<size_t>(tid)];
++      const int z_lo = ((nz - 1) * tid) / team_n;
++      const int z_hi = ((nz - 1) * (tid + 1)) / team_n;
++      for (int z = z_lo; z < z_hi; ++z) {
++        for (int y = 0; y < ny - 1; ++y) {
++          const int64_t row0 = z * plane + int64_t(y) * nx;
++          int x_start = 0;
++#if defined(__AVX512F__)
++          warpfns21::jac_row_avx512(nx - 1, y, z, row0, nx, plane, w0, w1, w2,
++                                    volscale, minJ, maxJ, g_min, g_max, g_lo, g_hi, lv, x_start);
++#endif
++          for (int x = x_start; x < nx - 1; ++x) {
++            const int64_t i000 = row0 + x;
++            const int64_t i100 = i000 + 1;
++            const int64_t i010 = i000 + nx;
++            const int64_t i110 = i010 + 1;
++            const int64_t i001 = i000 + plane;
++            const int64_t i101 = i001 + 1;
++            const int64_t i011 = i001 + nx;
++            const int64_t i111 = i011 + 1;
++            const float wx000=w0[i000], wx001=w0[i001], wx010=w0[i010], wx011=w0[i011],
++                        wx100=w0[i100], wx101=w0[i101], wx110=w0[i110], wx111=w0[i111];
++            const float wy000=w1[i000], wy001=w1[i001], wy010=w1[i010], wy011=w1[i011],
++                        wy100=w1[i100], wy101=w1[i101], wy110=w1[i110], wy111=w1[i111];
++            const float wz000=w2[i000], wz001=w2[i001], wz010=w2[i010], wz011=w2[i011],
++                        wz100=w2[i100], wz101=w2[i101], wz110=w2[i110], wz111=w2[i111];
++            float J[8];
++            J[0] = ((wx100-wx000)*((wy010-wy000)*(wz001-wz000)-(wy001-wy000)*(wz010-wz000))
++                  - (wx010-wx000)*((wy100-wy000)*(wz001-wz000)-(wy001-wy000)*(wz100-wz000))
++                  + (wx001-wx000)*((wy100-wy000)*(wz010-wz000)-(wy010-wy000)*(wz100-wz000))) * volscale;
++            J[1] = ((wx100-wx000)*((wy110-wy100)*(wz101-wz100)-(wy101-wy100)*(wz110-wz100))
++                  - (wx110-wx100)*((wy100-wy000)*(wz101-wz100)-(wy101-wy100)*(wz100-wz000))
++                  + (wx101-wx100)*((wy100-wy000)*(wz110-wz100)-(wy110-wy100)*(wz100-wz000))) * volscale;
++            J[2] = ((wx110-wx010)*((wy010-wy000)*(wz011-wz010)-(wy011-wy010)*(wz010-wz000))
++                  - (wx010-wx000)*((wy110-wy010)*(wz011-wz010)-(wy011-wy010)*(wz110-wz010))
++                  + (wx011-wx010)*((wy110-wy010)*(wz010-wz000)-(wy010-wy000)*(wz110-wz010))) * volscale;
++            J[3] = ((wx101-wx001)*((wy011-wy001)*(wz001-wz000)-(wy001-wy000)*(wz011-wz001))
++                  - (wx011-wx001)*((wy101-wy001)*(wz001-wz000)-(wy001-wy000)*(wz101-wz001))
++                  + (wx001-wx000)*((wy101-wy001)*(wz011-wz001)-(wy011-wy001)*(wz101-wz001))) * volscale;
++            J[4] = ((wx111-wx011)*((wy011-wy001)*(wz011-wz010)-(wy011-wy010)*(wz011-wz001))
++                  - (wx011-wx001)*((wy111-wy011)*(wz011-wz010)-(wy011-wy010)*(wz111-wz011))
++                  + (wx011-wx010)*((wy111-wy011)*(wz011-wz001)-(wy011-wy001)*(wz111-wz011))) * volscale;
++            J[5] = ((wx101-wx001)*((wy111-wy101)*(wz101-wz100)-(wy101-wy100)*(wz111-wz101))
++                  - (wx111-wx101)*((wy101-wy001)*(wz101-wz100)-(wy101-wy100)*(wz101-wz001))
++                  + (wx101-wx100)*((wy101-wy001)*(wz111-wz101)-(wy111-wy101)*(wz101-wz001))) * volscale;
++            J[6] = ((wx110-wx010)*((wy110-wy100)*(wz111-wz110)-(wy111-wy110)*(wz110-wz100))
++                  - (wx110-wx100)*((wy110-wy010)*(wz111-wz110)-(wy111-wy110)*(wz110-wz010))
++                  + (wx111-wx110)*((wy110-wy010)*(wz110-wz100)-(wy110-wy100)*(wz110-wz010))) * volscale;
++            J[7] = ((wx111-wx011)*((wy111-wy101)*(wz111-wz110)-(wy111-wy110)*(wz111-wz101))
++                  - (wx111-wx101)*((wy111-wy011)*(wz111-wz110)-(wy111-wy110)*(wz111-wz011))
++                  + (wx111-wx110)*((wy111-wy011)*(wz111-wz101)-(wy111-wy101)*(wz111-wz011))) * volscale;
++            for (int t = 0; t < 8; ++t) {
++              if (J[t] < g_min) g_min = J[t];
++              if (J[t] > g_max) g_max = J[t];
++              if (J[t] < minJ) { g_lo += 1; lv.push_back({x, y, z, t}); }
++              else if (J[t] > maxJ) { g_hi += 1; lv.push_back({x, y, z, t}); }
++            }
++          }
++        }
++      }
++    }
++    for (int t = 0; t < actual_thr; ++t) {
++      viols.insert(viols.end(), local_viols[static_cast<size_t>(t)].begin(),
++                   local_viols[static_cast<size_t>(t)].end());
++    }
++    jacobian_stats(1) = g_min; jacobian_stats(2) = g_max;
++    jacobian_stats(3) = double(g_lo); jacobian_stats(4) = double(g_hi);
++    topo_prof().jac_calls += 1;
++    topo_prof().total_corners += 8LL * (nx - 1) * (ny - 1) * (nz - 1);
++  }
++
+   void jacobian_check(volume4D<float>& jvol,
+                       ColumnVector& jacobian_stats,
+                       const volume4D<float>& warp,
+                       float minJ, float maxJ, bool use_vol)
+   {
+-    // set up jacobian stats to contain: min, max, num < minJ, num > maxJ
++    if (!use_vol) {
++      std::vector<JacViol> unused;
++      jacobian_check_sparse(warp, minJ, maxJ, jacobian_stats, unused);
++      return;
++    }
+     if (jacobian_stats.Nrows()!=4) { jacobian_stats.ReSize(4); }
+     jacobian_stats = 0.0;
+     jacobian_stats(1)=1.0; jacobian_stats(2)=1.0;
+-    if (use_vol) {
+-      if ((jvol.tsize()!=8) || !samesize(jvol[0],warp[0])) {
+-        jvol = warp;  // set up all the right properties
+-        jvol = 0.0f;
+-        for (int n=1; n<=5; n++) { jvol.addvolume(jvol[0]); }
+-      }
++    if ((jvol.tsize()!=8) || !samesize(jvol[0],warp[0])) {
++      jvol = warp; jvol = 0.0f;
++      for (int n=1; n<=5; n++) { jvol.addvolume(jvol[0]); }
+     }
+-
+-    auto warp0 = warp[0];
+-    auto warp1 = warp[1];
+-    auto warp2 = warp[2];
+-
+-    float Jfff, Jbff, Jfbf, Jffb, Jbbf, Jbfb, Jfbb, Jbbb;
+-    float wx000=0,wx001=0,wx010=0,wx011=0,wx100=0,wx101=0,wx110=0,wx111=0;
+-    float wy000=0,wy001=0,wy010=0,wy011=0,wy100=0,wy101=0,wy110=0,wy111=0;
+-    float wz000=0,wz001=0,wz010=0,wz011=0,wz100=0,wz101=0,wz110=0,wz111=0;
+-    float volscale=1.0/(warp.xdim() * warp.ydim() * warp.zdim());
+-    for (int z=warp.minz(); z<=warp.maxz()-1; z++) {
+-      for (int y=warp.miny(); y<=warp.maxy()-1; y++) {
+-        for (int x=warp.minx(); x<=warp.maxx()-1; x++) {
+-          warp0.getneighbours(x,y,z,wx000,wx001,wx010,wx011,
+-                              wx100,wx101,wx110,wx111);
+-          warp1.getneighbours(x,y,z,wy000,wy001,wy010,wy011,
+-                              wy100,wy101,wy110,wy111);
+-          warp2.getneighbours(x,y,z,wz000,wz001,wz010,wz011,
+-                              wz100,wz101,wz110,wz111);
+-          Jfff = (wx100-wx000) *
+-            ((wy010-wy000) * (wz001-wz000) - (wy001-wy000) * (wz010-wz000))
+-            - (wx010-wx000) *
+-            ((wy100-wy000) * (wz001-wz000) - (wy001-wy000) * (wz100-wz000))
+-            + (wx001-wx000) *
+-            ((wy100-wy000) * (wz010-wz000) - (wy010-wy000) * (wz100-wz000));
+-          Jfff *= volscale;
+-          if (Jfff<jacobian_stats(1)) { jacobian_stats(1)=Jfff; }
+-          if (Jfff>jacobian_stats(2)) { jacobian_stats(2)=Jfff; }
+-          if (Jfff<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jfff>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jbff = (wx100-wx000) *
+-            ((wy110-wy100) * (wz101-wz100) - (wy101-wy100) * (wz110-wz100))
+-            - (wx110-wx100) *
+-            ((wy100-wy000) * (wz101-wz100) - (wy101-wy100) * (wz100-wz000))
+-            + (wx101-wx100) *
+-            ((wy100-wy000) * (wz110-wz100) - (wy110-wy100) * (wz100-wz000));
+-          Jbff *= volscale;
+-          if (Jbff<jacobian_stats(1)) { jacobian_stats(1)=Jbff; }
+-          if (Jbff>jacobian_stats(2)) { jacobian_stats(2)=Jbff; }
+-          if (Jbff<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jbff>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jfbf = (wx110-wx010) *
+-            ((wy010-wy000) * (wz011-wz010) - (wy011-wy010) * (wz010-wz000))
+-            - (wx010-wx000) *
+-            ((wy110-wy010) * (wz011-wz010) - (wy011-wy010) * (wz110-wz010))
+-            + (wx011-wx010) *
+-            ((wy110-wy010) * (wz010-wz000) - (wy010-wy000) * (wz110-wz010));
+-          Jfbf *= volscale;
+-          if (Jfbf<jacobian_stats(1)) { jacobian_stats(1)=Jfbf; }
+-          if (Jfbf>jacobian_stats(2)) { jacobian_stats(2)=Jfbf; }
+-          if (Jfbf<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jfbf>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jffb = (wx101-wx001) *
+-            ((wy011-wy001) * (wz001-wz000) - (wy001-wy000) * (wz011-wz001))
+-            - (wx011-wx001) *
+-            ((wy101-wy001) * (wz001-wz000) - (wy001-wy000) * (wz101-wz001))
+-            + (wx001-wx000) *
+-            ((wy101-wy001) * (wz011-wz001) - (wy011-wy001) * (wz101-wz001));
+-          Jffb *= volscale;
+-          if (Jffb<jacobian_stats(1)) { jacobian_stats(1)=Jffb; }
+-          if (Jffb>jacobian_stats(2)) { jacobian_stats(2)=Jffb; }
+-          if (Jffb<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jffb>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jfbb = (wx111-wx011) *
+-            ((wy011-wy001) * (wz011-wz010) - (wy011-wy010) * (wz011-wz001))
+-            - (wx011-wx001) *
+-            ((wy111-wy011) * (wz011-wz010) - (wy011-wy010) * (wz111-wz011))
+-            + (wx011-wx010) *
+-            ((wy111-wy011) * (wz011-wz001) - (wy011-wy001) * (wz111-wz011));
+-          Jfbb *= volscale;
+-          if (Jfbb<jacobian_stats(1)) { jacobian_stats(1)=Jfbb; }
+-          if (Jfbb>jacobian_stats(2)) { jacobian_stats(2)=Jfbb; }
+-          if (Jfbb<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jfbb>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jbfb = (wx101-wx001) *
+-            ((wy111-wy101) * (wz101-wz100) - (wy101-wy100) * (wz111-wz101))
+-            - (wx111-wx101) *
+-            ((wy101-wy001) * (wz101-wz100) - (wy101-wy100) * (wz101-wz001))
+-            + (wx101-wx100) *
+-            ((wy101-wy001) * (wz111-wz101) - (wy111-wy101) * (wz101-wz001));
+-          Jbfb *= volscale;
+-          if (Jbfb<jacobian_stats(1)) { jacobian_stats(1)=Jbfb; }
+-          if (Jbfb>jacobian_stats(2)) { jacobian_stats(2)=Jbfb; }
+-          if (Jbfb<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jbfb>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jbbf = (wx110-wx010) *
+-            ((wy110-wy100) * (wz111-wz110) - (wy111-wy110) * (wz110-wz100))
+-            - (wx110-wx100) *
+-            ((wy110-wy010) * (wz111-wz110) - (wy111-wy110) * (wz110-wz010))
+-            + (wx111-wx110) *
+-            ((wy110-wy010) * (wz110-wz100) - (wy110-wy100) * (wz110-wz010));
+-          Jbbf *= volscale;
+-          if (Jbbf<jacobian_stats(1)) { jacobian_stats(1)=Jbbf; }
+-          if (Jbbf>jacobian_stats(2)) { jacobian_stats(2)=Jbbf; }
+-          if (Jbbf<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jbbf>maxJ) { jacobian_stats(4)+=1.0; }
+-          Jbbb = (wx111-wx011) *
+-            ((wy111-wy101) * (wz111-wz110) - (wy111-wy110) * (wz111-wz101))
+-            - (wx111-wx101) *
+-            ((wy111-wy011) * (wz111-wz110) - (wy111-wy110) * (wz111-wz011))
+-            + (wx111-wx110) *
+-            ((wy111-wy011) * (wz111-wz101) - (wy111-wy101) * (wz111-wz011));
+-          Jbbb *= volscale;
+-          if (Jbbb<jacobian_stats(1)) { jacobian_stats(1)=Jbbb; }
+-          if (Jbbb>jacobian_stats(2)) { jacobian_stats(2)=Jbbb; }
+-          if (Jbbb<minJ) { jacobian_stats(3)+=1.0; }
+-          if (Jbbb>maxJ) { jacobian_stats(4)+=1.0; }
+-          if (use_vol) {
+-            // the following must be consistent with get_jac_offset()
+-            jvol(x,y,z,0) = Jfff;
+-            jvol(x,y,z,1) = Jbff;
+-            jvol(x,y,z,2) = Jfbf;
+-            jvol(x,y,z,3) = Jffb;
+-            jvol(x,y,z,4) = Jfbb;
+-            jvol(x,y,z,5) = Jbfb;
+-            jvol(x,y,z,6) = Jbbf;
+-            jvol(x,y,z,7) = Jbbb;
++    const int nx = warp.xsize(), ny = warp.ysize(), nz = warp.zsize();
++    const int64_t plane = int64_t(nx) * ny, volsz = plane * nz;
++    const float *w0 = warp.fbegin(), *w1 = w0 + volsz, *w2 = w0 + 2 * volsz;
++    float* jbase = jvol.nsfbegin();
++    const float volscale = 1.0/(warp.xdim() * warp.ydim() * warp.zdim());
++    double g_min = 1.0, g_max = 1.0;
++    long long g_lo = 0, g_hi = 0;
++    #pragma omp parallel for collapse(2) schedule(static) reduction(min:g_min) reduction(max:g_max) reduction(+:g_lo,g_hi)
++    for (int z = 0; z < nz - 1; ++z) {
++      for (int y = 0; y < ny - 1; ++y) {
++        const int64_t row0 = z * plane + int64_t(y) * nx;
++        for (int x = 0; x < nx - 1; ++x) {
++          const int64_t i000=row0+x, i100=i000+1, i010=i000+nx, i110=i010+1;
++          const int64_t i001=i000+plane, i101=i001+1, i011=i001+nx, i111=i011+1;
++          const float wx000=w0[i000], wx001=w0[i001], wx010=w0[i010], wx011=w0[i011],
++                      wx100=w0[i100], wx101=w0[i101], wx110=w0[i110], wx111=w0[i111];
++          const float wy000=w1[i000], wy001=w1[i001], wy010=w1[i010], wy011=w1[i011],
++                      wy100=w1[i100], wy101=w1[i101], wy110=w1[i110], wy111=w1[i111];
++          const float wz000=w2[i000], wz001=w2[i001], wz010=w2[i010], wz011=w2[i011],
++                      wz100=w2[i100], wz101=w2[i101], wz110=w2[i110], wz111=w2[i111];
++          float J[8];
++          J[0] = ((wx100-wx000)*((wy010-wy000)*(wz001-wz000)-(wy001-wy000)*(wz010-wz000))
++                - (wx010-wx000)*((wy100-wy000)*(wz001-wz000)-(wy001-wy000)*(wz100-wz000))
++                + (wx001-wx000)*((wy100-wy000)*(wz010-wz000)-(wy010-wy000)*(wz100-wz000))) * volscale;
++          J[1] = ((wx100-wx000)*((wy110-wy100)*(wz101-wz100)-(wy101-wy100)*(wz110-wz100))
++                - (wx110-wx100)*((wy100-wy000)*(wz101-wz100)-(wy101-wy100)*(wz100-wz000))
++                + (wx101-wx100)*((wy100-wy000)*(wz110-wz100)-(wy110-wy100)*(wz100-wz000))) * volscale;
++          J[2] = ((wx110-wx010)*((wy010-wy000)*(wz011-wz010)-(wy011-wy010)*(wz010-wz000))
++                - (wx010-wx000)*((wy110-wy010)*(wz011-wz010)-(wy011-wy010)*(wz110-wz010))
++                + (wx011-wx010)*((wy110-wy010)*(wz010-wz000)-(wy010-wy000)*(wz110-wz010))) * volscale;
++          J[3] = ((wx101-wx001)*((wy011-wy001)*(wz001-wz000)-(wy001-wy000)*(wz011-wz001))
++                - (wx011-wx001)*((wy101-wy001)*(wz001-wz000)-(wy001-wy000)*(wz101-wz001))
++                + (wx001-wx000)*((wy101-wy001)*(wz011-wz001)-(wy011-wy001)*(wz101-wz001))) * volscale;
++          J[4] = ((wx111-wx011)*((wy011-wy001)*(wz011-wz010)-(wy011-wy010)*(wz011-wz001))
++                - (wx011-wx001)*((wy111-wy011)*(wz011-wz010)-(wy011-wy010)*(wz111-wz011))
++                + (wx011-wx010)*((wy111-wy011)*(wz011-wz001)-(wy011-wy001)*(wz111-wz011))) * volscale;
++          J[5] = ((wx101-wx001)*((wy111-wy101)*(wz101-wz100)-(wy101-wy100)*(wz111-wz101))
++                - (wx111-wx101)*((wy101-wy001)*(wz101-wz100)-(wy101-wy100)*(wz101-wz001))
++                + (wx101-wx100)*((wy101-wy001)*(wz111-wz101)-(wy111-wy101)*(wz101-wz001))) * volscale;
++          J[6] = ((wx110-wx010)*((wy110-wy100)*(wz111-wz110)-(wy111-wy110)*(wz110-wz100))
++                - (wx110-wx100)*((wy110-wy010)*(wz111-wz110)-(wy111-wy110)*(wz110-wz010))
++                + (wx111-wx110)*((wy110-wy010)*(wz110-wz100)-(wy110-wy100)*(wz110-wz010))) * volscale;
++          J[7] = ((wx111-wx011)*((wy111-wy101)*(wz111-wz110)-(wy111-wy110)*(wz111-wz101))
++                - (wx111-wx101)*((wy111-wy011)*(wz111-wz110)-(wy111-wy110)*(wz111-wz011))
++                + (wx111-wx110)*((wy111-wy011)*(wz111-wz101)-(wy111-wy101)*(wz111-wz011))) * volscale;
++          for (int t = 0; t < 8; ++t) {
++            if (J[t] < g_min) g_min = J[t];
++            if (J[t] > g_max) g_max = J[t];
++            if (J[t] < minJ) g_lo += 1;
++            if (J[t] > maxJ) g_hi += 1;
++            jbase[t * volsz + i000] = J[t];
+           }
+         }
+       }
+     }
++    jacobian_stats(1) = g_min; jacobian_stats(2) = g_max;
++    jacobian_stats(3) = double(g_lo); jacobian_stats(4) = double(g_hi);
+   }
+ 
+-
+   volume4D<float> jacobian_check(ColumnVector& jacobian_stats,
+                                  const volume4D<float>& warp,
+                                  float minJ, float maxJ)
+@@ -567,231 +680,67 @@
+ 
+   void grad_calc(volume4D<float>& gradvols, const volume4D<float>& warp)
+   {
+-    // returns gradients in the order: dx'/dx, dx'/dy, dx'/dz, dy'/dx, etc
+     if ((gradvols.tsize()!=9) || !samesize(gradvols[0],warp[0])) {
+-      gradvols = warp;  // set up all the right properties
+-      gradvols=0.0f;
+-      for (int n=1; n<=6; n++) { gradvols.addvolume(gradvols[0]); }
++      gradvols.reinitialize(warp.xsize(), warp.ysize(), warp.zsize(), 9);
++      gradvols.copyproperties(warp);
+     }
+-
+-    auto warp0 = warp[0];
+-    auto warp1 = warp[1];
+-    auto warp2 = warp[2];
+-
+-    float dx=warp.xdim(), dy=warp.ydim(), dz=warp.zdim();
+-    float wx000=0,wx001=0,wx010=0,wx011=0,wx100=0,wx101=0,wx110=0,wx111=0;
+-    float wy000=0,wy001=0,wy010=0,wy011=0,wy100=0,wy101=0,wy110=0,wy111=0;
+-    float wz000=0,wz001=0,wz010=0,wz011=0,wz100=0,wz101=0,wz110=0,wz111=0;
+-    for (int z=warp.minz(); z<=warp.maxz(); z++) {
+-      for (int y=warp.miny(); y<=warp.maxy(); y++) {
+-        for (int x=warp.minx(); x<=warp.maxx(); x++) {
+-          if ((z<warp.maxz()) && (y<warp.maxy()) && (x<warp.maxx())) {
+-            warp0.getneighbours(x,y,z,wx000,wx001,wx010,wx011,
+-                                wx100,wx101,wx110,wx111);
+-            warp1.getneighbours(x,y,z,wy000,wy001,wy010,wy011,
+-                                wy100,wy101,wy110,wy111);
+-            warp2.getneighbours(x,y,z,wz000,wz001,wz010,wz011,
+-                                wz100,wz101,wz110,wz111);
+-            /*
+-              gradvols[0](x,y,z) = (wx100-wx000)/dx;
+-              gradvols[1](x,y,z) = (wx010-wx000)/dy;
+-              gradvols[2](x,y,z) = (wx001-wx000)/dz;
+-              gradvols[3](x,y,z) = (wy100-wy000)/dx;
+-              gradvols[4](x,y,z) = (wy010-wy000)/dy;
+-              gradvols[5](x,y,z) = (wy001-wy000)/dz;
+-              gradvols[6](x,y,z) = (wz100-wz000)/dx;
+-              gradvols[7](x,y,z) = (wz010-wz000)/dy;
+-              gradvols[8](x,y,z) = (wz001-wz000)/dz;
+-            */
+-            gradvols(x,y,z,0) = (wx100-wx000)/dx;
+-            gradvols(x,y,z,1) = (wx010-wx000)/dx;
+-            gradvols(x,y,z,2) = (wx001-wx000)/dx;
+-            gradvols(x,y,z,3) = (wy100-wy000)/dy;
+-            gradvols(x,y,z,4) = (wy010-wy000)/dy;
+-            gradvols(x,y,z,5) = (wy001-wy000)/dy;
+-            gradvols(x,y,z,6) = (wz100-wz000)/dz;
+-            gradvols(x,y,z,7) = (wz010-wz000)/dz;
+-            gradvols(x,y,z,8) = (wz001-wz000)/dz;
+-          } else {
+-            int x2=x+1,y2=y+1,z2=z+1;
+-            if (x2>warp.maxx()) { x2 -= warp.maxx() + 1 - warp.minx(); }
+-            if (y2>warp.maxy()) { y2 -= warp.maxy() + 1 - warp.miny(); }
+-            if (z2>warp.maxz()) { z2 -= warp.maxz() + 1 - warp.minz(); }
+-            /*
+-               	  gradvols[0](x,y,z) = (warp[0](x2,y,z) - warp[0](x,y,z))/dx;
+-              gradvols[1](x,y,z) = (warp[0](x,y2,z) - warp[0](x,y,z))/dy;
+-              gradvols[2](x,y,z) = (warp[0](x,y,z2) - warp[0](x,y,z))/dz;
+-              gradvols[3](x,y,z) = (warp[1](x2,y,z) - warp[1](x,y,z))/dx;
+-              gradvols[4](x,y,z) = (warp[1](x,y2,z) - warp[1](x,y,z))/dy;
+-              gradvols[5](x,y,z) = (warp[1](x,y,z2) - warp[1](x,y,z))/dz;
+-              gradvols[6](x,y,z) = (warp[2](x2,y,z) - warp[2](x,y,z))/dx;
+-              gradvols[7](x,y,z) = (warp[2](x,y2,z) - warp[2](x,y,z))/dy;
+-              gradvols[8](x,y,z) = (warp[2](x,y,z2) - warp[2](x,y,z))/dz;
+-            */
+-            gradvols(x,y,z,0) = (warp(x2,y,z,0) - warp(x,y,z,0))/dx;
+-            gradvols(x,y,z,1) = (warp(x,y2,z,0) - warp(x,y,z,0))/dx;
+-            gradvols(x,y,z,2) = (warp(x,y,z2,0) - warp(x,y,z,0))/dx;
+-            gradvols(x,y,z,3) = (warp(x2,y,z,1) - warp(x,y,z,1))/dy;
+-            gradvols(x,y,z,4) = (warp(x,y2,z,1) - warp(x,y,z,1))/dy;
+-            gradvols(x,y,z,5) = (warp(x,y,z2,1) - warp(x,y,z,1))/dy;
+-            gradvols(x,y,z,6) = (warp(x2,y,z,2) - warp(x,y,z,2))/dz;
+-            gradvols(x,y,z,7) = (warp(x,y2,z,2) - warp(x,y,z,2))/dz;
+-            gradvols(x,y,z,8) = (warp(x,y,z2,2) - warp(x,y,z,2))/dz;
++    const int nx = warp.xsize(), ny = warp.ysize(), nz = warp.zsize();
++    const int64_t plane = int64_t(nx) * ny, volsz = plane * nz;
++    const float *w0 = warp.fbegin(), *w1 = w0 + volsz, *w2 = w0 + 2 * volsz;
++    float* gb = gradvols.nsfbegin();
++    const float dx = warp.xdim(), dy = warp.ydim(), dz = warp.zdim();
++    #pragma omp parallel for collapse(2) schedule(static)
++    for (int z = 0; z < nz; ++z) {
++      for (int y = 0; y < ny; ++y) {
++        const int z2 = (z + 1 < nz) ? (z + 1) : 0;
++        const int y2 = (y + 1 < ny) ? (y + 1) : 0;
++        const int64_t rz = z * plane, rz2 = z2 * plane;
++        const int64_t ry = int64_t(y) * nx, ry2 = int64_t(y2) * nx;
++        int x = 0;
++#if defined(__AVX512F__)
++        if (ordered_fft::fft_fuse_v23_enabled()) {
++          const __m512 vdx = _mm512_set1_ps(dx), vdy = _mm512_set1_ps(dy), vdz = _mm512_set1_ps(dz);
++          for (; x + 16 <= nx - 1; x += 16) {
++            const int64_t idx = rz + ry + x;
++            const int64_t iy2 = rz + ry2 + x, iz2 = rz2 + ry + x;
++            const __m512 wx0 = _mm512_loadu_ps(w0 + idx);
++            const __m512 wy0 = _mm512_loadu_ps(w1 + idx);
++            const __m512 wz0 = _mm512_loadu_ps(w2 + idx);
++            _mm512_storeu_ps(gb + 0 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w0 + idx + 1), wx0), vdx));
++            _mm512_storeu_ps(gb + 1 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w0 + iy2), wx0), vdx));
++            _mm512_storeu_ps(gb + 2 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w0 + iz2), wx0), vdx));
++            _mm512_storeu_ps(gb + 3 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w1 + idx + 1), wy0), vdy));
++            _mm512_storeu_ps(gb + 4 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w1 + iy2), wy0), vdy));
++            _mm512_storeu_ps(gb + 5 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w1 + iz2), wy0), vdy));
++            _mm512_storeu_ps(gb + 6 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w2 + idx + 1), wz0), vdz));
++            _mm512_storeu_ps(gb + 7 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w2 + iy2), wz0), vdz));
++            _mm512_storeu_ps(gb + 8 * volsz + idx, _mm512_div_ps(_mm512_sub_ps(_mm512_loadu_ps(w2 + iz2), wz0), vdz));
+           }
+         }
+-      }
+-    }
+-  }
+-
+-  ///////////////////////////////////////////////////////////////////////////////////////////////
+-  //
+-  // I am using warpfns_ifft3 and warpfns_fft3 in lieu of the more general ifft3 and fft3 that
+-  // are a part of the NEWIMAGE namespace. This is because by sacrificing "generality" I can
+-  // make them ~30% faster, which I considered worth it since they are potentially called many
+-  // times as part of projecting a deformation field onto a "Jacobian-limited surface".
+-  //
+-  // Note also that I have already tried _lots_ of ways to speed them up further by e.g.
+-  // using pointers into NEWMAT and NEWIMAGE data and by using NEWMAT::RealFFT and
+-  // NEWMAT::RealFFTI for the first and last dimension transforms respectively. In neither
+-  // case was the speed up sufficient to motivate the increased complexity of the code.
+-  //
+-  ///////////////////////////////////////////////////////////////////////////////////////////////
+-
+-  void warpfns_ifft3(const NEWIMAGE::volume<float>&    rein,
+-                     const NEWIMAGE::volume<float>&    imin,
+-                     NEWIMAGE::volume<float>&          out)
+-  {
+-    if (!samesize(rein,out)) out = rein;
+-
+-    NEWIMAGE::volume<float>  retmp(rein.xsize(),rein.ysize(),rein.zsize());
+-    NEWIMAGE::volume<float>  imtmp(rein.xsize(),rein.ysize(),rein.zsize());
+-    out = 0.0; retmp = 0.0; imtmp = 0.0;
+-    // In x-direction
+-    NEWMAT::ColumnVector reinv(rein.xsize());
+-    NEWMAT::ColumnVector iminv(rein.xsize());
+-    NEWMAT::ColumnVector reoutv(rein.xsize());
+-    NEWMAT::ColumnVector imoutv(rein.xsize());
+-    for (int k=0; k<rein.zsize(); k++) {
+-      for (int j=0; j<rein.ysize(); j++) {
+-        for (int i=0; i<rein.xsize(); i++) {
+-          reinv(i+1) = rein(i,j,k);
+-          iminv(i+1) = imin(i,j,k);
++#endif
++        for (; x < nx; ++x) {
++          const int x2 = (x + 1 < nx) ? (x + 1) : 0;
++          const int64_t idx = rz + ry + x;
++          const int64_t ix2 = rz + ry + x2, iy2 = rz + ry2 + x, iz2 = rz2 + ry + x;
++          const float wx0 = w0[idx], wy0 = w1[idx], wz0 = w2[idx];
++          gb[0 * volsz + idx] = (w0[ix2] - wx0) / dx;
++          gb[1 * volsz + idx] = (w0[iy2] - wx0) / dx;
++          gb[2 * volsz + idx] = (w0[iz2] - wx0) / dx;
++          gb[3 * volsz + idx] = (w1[ix2] - wy0) / dy;
++          gb[4 * volsz + idx] = (w1[iy2] - wy0) / dy;
++          gb[5 * volsz + idx] = (w1[iz2] - wy0) / dy;
++          gb[6 * volsz + idx] = (w2[ix2] - wz0) / dz;
++          gb[7 * volsz + idx] = (w2[iy2] - wz0) / dz;
++          gb[8 * volsz + idx] = (w2[iz2] - wz0) / dz;
+         }
+-        FFTI(reinv,iminv,reoutv,imoutv);
+-        for (int i=0; i<rein.xsize(); i++) {
+-          retmp(i,j,k) = reoutv(i+1);
+-          imtmp(i,j,k) = imoutv(i+1);
+-        }
+       }
+     }
+-    // Y-direction
+-    reinv.ReSize(rein.ysize());
+-    iminv.ReSize(rein.ysize());
+-    reoutv.ReSize(rein.ysize());
+-    imoutv.ReSize(rein.ysize());
+-    for (int k=0; k<rein.zsize(); k++) {
+-      for (int i=0; i<rein.xsize(); i++) {
+-        for (int j=0; j<rein.ysize(); j++) {
+-          reinv(j+1) = retmp(i,j,k);
+-          iminv(j+1) = imtmp(i,j,k);
+-        }
+-        FFTI(reinv,iminv,reoutv,imoutv);
+-        for (int j=0; j<rein.ysize(); j++) {
+-          retmp(i,j,k) = reoutv(j+1);
+-          imtmp(i,j,k) = imoutv(j+1);
+-        }
+-      }
+-    }
+-    // And z-direction
+-    reinv.ReSize(rein.zsize());
+-    iminv.ReSize(rein.zsize());
+-    reoutv.ReSize(rein.zsize());
+-    imoutv.ReSize(rein.zsize());
+-    for (int j=0; j<rein.ysize(); j++) {
+-      for (int i=0; i<rein.xsize(); i++) {
+-        for (int k=0; k<rein.zsize(); k++) {
+-          reinv(k+1) = retmp(i,j,k);
+-          iminv(k+1) = imtmp(i,j,k);
+-        }
+-        FFTI(reinv,iminv,reoutv,imoutv);
+-        for (int k=0; k<rein.zsize(); k++) {
+-          out(i,j,k) = reoutv(k+1);
+-        }
+-      }
+-    }
+-    return;
+   }
+ 
+-  void warpfns_fft3(const NEWIMAGE::volume<float>&    in,
+-                    NEWIMAGE::volume<float>&          reout,
+-                    NEWIMAGE::volume<float>&          imout)
+-  {
+-    if (!samesize(in,reout)) reout = in;
+-    if (!samesize(in,imout)) imout = in;
+-    reout = 0.0;
+-    imout = 0.0;
+-    // cout << "x-direction" << endl;
+-    // In x-direction
+-    NEWMAT::ColumnVector reinv(in.xsize());
+-    NEWMAT::ColumnVector iminv(in.xsize());
+-    NEWMAT::ColumnVector reoutv(in.xsize());
+-    NEWMAT::ColumnVector imoutv(in.xsize());
+-    reinv = 0.0; iminv = 0.0;
+-    for (int k=0; k<in.zsize(); k++) {
+-      for (int j=0; j<in.ysize(); j++) {
+-        for (int i=0; i<in.xsize(); i++) {
+-          reinv(i+1) = in(i,j,k);
+-        }
+-        FFT(reinv,iminv,reoutv,imoutv);
+-        for (int i=0; i<in.xsize(); i++) {
+-          reout(i,j,k) = reoutv(i+1);
+-          imout(i,j,k) = imoutv(i+1);
+-        }
+-      }
+-    }
+-    // In y-direction
+-    // cout << "y-direction" << endl;
+-    reinv.ReSize(in.ysize());
+-    iminv.ReSize(in.ysize());
+-    reoutv.ReSize(in.ysize());
+-    imoutv.ReSize(in.ysize());
+-    reinv = 0.0; iminv = 0.0;
+-    for (int k=0; k<in.zsize(); k++) {
+-      for (int i=0; i<in.xsize(); i++) {
+-        for (int j=0; j<in.ysize(); j++) {
+-          reinv(j+1) = reout(i,j,k);
+-          iminv(j+1) = imout(i,j,k);
+-        }
+-        FFT(reinv,iminv,reoutv,imoutv);
+-        for (int j=0; j<in.ysize(); j++) {
+-          reout(i,j,k) = reoutv(j+1);
+-          imout(i,j,k) = imoutv(j+1);
+-        }
+-      }
+-    }
+-    // And z-direction
+-    // cout << "z-direction" << endl;
+-    reinv.ReSize(in.zsize());
+-    iminv.ReSize(in.zsize());
+-    reoutv.ReSize(in.zsize());
+-    imoutv.ReSize(in.zsize());
+-    reinv = 0.0; iminv = 0.0;
+-    for (int j=0; j<in.ysize(); j++) {
+-      for (int i=0; i<in.xsize(); i++) {
+-        for (int k=0; k<in.zsize(); k++) {
+-          reinv(k+1) = reout(i,j,k);
+-          iminv(k+1) = imout(i,j,k);
+-        }
+-        FFT(reinv,iminv,reoutv,imoutv);
+-        for (int k=0; k<in.zsize(); k++) {
+-          reout(i,j,k) = reoutv(k+1);
+-          imout(i,j,k) = imoutv(k+1);
+-        }
+-      }
+-    }
+-    return;
+-  }
++  void warpfns_ifft3(const NEWIMAGE::volume<float>& re, const NEWIMAGE::volume<float>& im, NEWIMAGE::volume<float>& out){ordered_fft::inverse(re,im,out);}
+ 
++  void warpfns_fft3(const NEWIMAGE::volume<float>& in, NEWIMAGE::volume<float>& re, NEWIMAGE::volume<float>& im){ordered_fft::forward(in,re,im);}
++
+   void integrate_gradient_field(volume4D<float>& newwarp,
+                                 const volume4D<float>& grad,
+                                 float warpmeanx, float warpmeany, float warpmeanz)
+@@ -809,62 +758,172 @@
+       for (int n=8; n>2; n--) { newwarp.deletevolume(n); }
+       newwarp = 0.0f;
+     }
+-    volume4D<float> gradkre(newwarp), gradkim(newwarp);
+-    float gradkrealx, gradkimagx, gradkrealy, gradkimagy, gradkrealz, gradkimagz;
+-    // enforce things separately for gradients of warp[0], warp[1] and warp[2]
+-    for (int n=0; n<3; n++) {
+-      // take FFT of the x,y,z gradient fields (of warp[n])
+-      ShadowVolume<float> gradkre0(gradkre[0]),gradkre1(gradkre[1]),gradkre2(gradkre[2]);
+-      ShadowVolume<float> gradkim0(gradkim[0]),gradkim1(gradkim[1]),gradkim2(gradkim[2]);
+-      warpfns_fft3(grad[n*3+0],gradkre0,gradkim0);
+-      warpfns_fft3(grad[n*3+1],gradkre1,gradkim1);
+-      warpfns_fft3(grad[n*3+2],gradkre2,gradkim2);
+-      for (int z=grad.minz(); z<=grad.maxz(); z++) {
+-        float argz=2.0*M_PI*z/Nz;
+-        float cosz=cos(argz), sinz=sin(argz);
+-        for (int y=grad.miny(); y<=grad.maxy(); y++) {
+-          float argy=2.0*M_PI*y/Ny;
+-          float cosy=cos(argy), siny=sin(argy);
+-          for (int x=grad.minx(); x<=grad.maxx(); x++) {
+-            float argx=2.0*M_PI*x/Nx;
+-            float cosx=cos(argx), sinx=sin(argx);
+-            float norm = 6.0 - 2.0*cosz - 2.0*cosy - 2.0*cosx;
+-            gradkrealx = gradkre(x,y,z,0);
+-            gradkimagx = gradkim(x,y,z,0);
+-            gradkrealy = gradkre(x,y,z,1);
+-            gradkimagy = gradkim(x,y,z,1);
+-            gradkrealz = gradkre(x,y,z,2);
+-            gradkimagz = gradkim(x,y,z,2);
+-            float dotprodre = gradkrealx * (cosx-1) + gradkimagx * sinx;
+-            float dotprodim = gradkimagx * (cosx-1) - gradkrealx * sinx;
+-            dotprodre += gradkrealy * (cosy-1) + gradkimagy * siny;
+-            dotprodim += gradkimagy * (cosy-1) - gradkrealy * siny;
+-            dotprodre += gradkrealz * (cosz-1) + gradkimagz * sinz;
+-            dotprodim += gradkimagz * (cosz-1) - gradkrealz * sinz;
+-            // write back values into gradkre[0] and gradkim[0]
+-            if (fabs(norm)>1e-12) {
+-              gradkre(x,y,z,0) = dotprodre / norm;
+-              gradkim(x,y,z,0) = dotprodim / norm;
+-            } else {
+-              gradkre(x,y,z,0) = 0;
+-              gradkim(x,y,z,0) = 0;
++    static volume4D<float> gradkre, gradkim;
++    const int64_t plane = int64_t(Nx) * Ny, volsz = plane * Nz;
++    if (!samesize(gradkre, newwarp)) {
++      gradkre.reinitialize(Nx, Ny, Nz, newwarp.tsize()); gradkre.copyproperties(newwarp);
++      gradkim.reinitialize(Nx, Ny, Nz, newwarp.tsize()); gradkim.copyproperties(newwarp);
++      if (ordered_fft::fft_fuse_v23_enabled()) {
++        ordered_fft::madvise_hugepage_region(gradkre.nsfbegin(), size_t(volsz) * size_t(newwarp.tsize()) * sizeof(float));
++        ordered_fft::madvise_hugepage_region(gradkim.nsfbegin(), size_t(volsz) * size_t(newwarp.tsize()) * sizeof(float));
++      }
++    }
++    std::vector<float> cosx_t(Nx), sinx_t(Nx), cosy_t(Ny), siny_t(Ny), cosz_t(Nz), sinz_t(Nz);
++    for (int x=0; x<Nx; ++x) { float a = 2.0*M_PI*x/Nx; cosx_t[x] = cos(a); sinx_t[x] = sin(a); }
++    for (int y=0; y<Ny; ++y) { float a = 2.0*M_PI*y/Ny; cosy_t[y] = cos(a); siny_t[y] = sin(a); }
++    for (int z=0; z<Nz; ++z) { float a = 2.0*M_PI*z/Nz; cosz_t[z] = cos(a); sinz_t[z] = sin(a); }
++    const float dx = grad.xdim(), dy = grad.ydim(), dz = grad.zdim();
++    const float mx = warpmeanx, my = warpmeany, mz = warpmeanz;
++
++    auto fourier_proj_row = [&](int z, int y, float* kre0, float* kre1, float* kre2,
++                                float* kim0, float* kim1, float* kim2) {
++      const float cosz = cosz_t[z], sinz = sinz_t[z], cosy = cosy_t[y], siny = siny_t[y];
++      const double norm_yz = (6.0 - 2.0 * double(cosz)) - 2.0 * double(cosy);
++      const float cym1 = cosy - 1.0f, czm1 = cosz - 1.0f;
++      const int64_t row_off = z * plane + int64_t(y) * Nx;
++      int x = 0;
++#if defined(__AVX512F__)
++      const __m512 vcym1 = _mm512_set1_ps(cym1), vsiny = _mm512_set1_ps(siny);
++      const __m512 vczm1 = _mm512_set1_ps(czm1), vsinz = _mm512_set1_ps(sinz);
++      const __m512 vone = _mm512_set1_ps(1.0f), vzero = _mm512_setzero_ps();
++      const __m512d vnyz = _mm512_set1_pd(norm_yz), vtwo_d = _mm512_set1_pd(2.0), vthr_d = _mm512_set1_pd(1e-12);
++      const __m512d vabs_d = _mm512_castsi512_pd(_mm512_set1_epi64(0x7FFFFFFFFFFFFFFFULL));
++      for (; x + 16 <= Nx; x += 16) {
++        const int64_t idx = row_off + x;
++        const __m512 vcosx = _mm512_loadu_ps(cosx_t.data() + x);
++        const __m512 vsinx = _mm512_loadu_ps(sinx_t.data() + x);
++        const __m512 vcxm1 = _mm512_sub_ps(vcosx, vone);
++        const __m512d n0 = _mm512_sub_pd(vnyz, _mm512_mul_pd(vtwo_d, _mm512_cvtps_pd(_mm512_castps512_ps256(vcosx))));
++        const __m512d n1 = _mm512_sub_pd(vnyz, _mm512_mul_pd(vtwo_d, _mm512_cvtps_pd(_mm512_extractf32x8_ps(vcosx, 1))));
++        const __m512 vnorm = _mm512_insertf32x8(_mm512_castps256_ps512(_mm512_cvtpd_ps(n0)), _mm512_cvtpd_ps(n1), 1);
++        const __mmask8 k0 = _mm512_cmp_pd_mask(_mm512_and_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(vnorm)), vabs_d), vthr_d, _CMP_GT_OQ);
++        const __mmask8 k1 = _mm512_cmp_pd_mask(_mm512_and_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(vnorm, 1)), vabs_d), vthr_d, _CMP_GT_OQ);
++        const __mmask16 km = static_cast<__mmask16>(uint32_t(k0) | (uint32_t(k1) << 8));
++        const __m512 rx = _mm512_loadu_ps(kre0 + idx), ix = _mm512_loadu_ps(kim0 + idx);
++        const __m512 ry = _mm512_loadu_ps(kre1 + idx), iy = _mm512_loadu_ps(kim1 + idx);
++        const __m512 rz = _mm512_loadu_ps(kre2 + idx), iz = _mm512_loadu_ps(kim2 + idx);
++        __m512 dre = _mm512_add_ps(_mm512_mul_ps(rx, vcxm1), _mm512_mul_ps(ix, vsinx));
++        __m512 dim = _mm512_sub_ps(_mm512_mul_ps(ix, vcxm1), _mm512_mul_ps(rx, vsinx));
++        dre = _mm512_add_ps(dre, _mm512_add_ps(_mm512_mul_ps(ry, vcym1), _mm512_mul_ps(iy, vsiny)));
++        dim = _mm512_add_ps(dim, _mm512_sub_ps(_mm512_mul_ps(iy, vcym1), _mm512_mul_ps(ry, vsiny)));
++        dre = _mm512_add_ps(dre, _mm512_add_ps(_mm512_mul_ps(rz, vczm1), _mm512_mul_ps(iz, vsinz)));
++        dim = _mm512_add_ps(dim, _mm512_sub_ps(_mm512_mul_ps(iz, vczm1), _mm512_mul_ps(rz, vsinz)));
++        _mm512_storeu_ps(kre0 + idx, _mm512_mask_div_ps(vzero, km, dre, vnorm));
++        _mm512_storeu_ps(kim0 + idx, _mm512_mask_div_ps(vzero, km, dim, vnorm));
++      }
++#endif
++      for (; x<Nx; x++) {
++        const float cosx = cosx_t[x], sinx = sinx_t[x];
++        const float norm = static_cast<float>(norm_yz - 2.0 * double(cosx));
++        const int64_t idx = row_off + x;
++        const float gradkrealx = kre0[idx], gradkimagx = kim0[idx];
++        const float gradkrealy = kre1[idx], gradkimagy = kim1[idx];
++        const float gradkrealz = kre2[idx], gradkimagz = kim2[idx];
++        float dotprodre = gradkrealx * (cosx-1) + gradkimagx * sinx;
++        float dotprodim = gradkimagx * (cosx-1) - gradkrealx * sinx;
++        dotprodre += gradkrealy * (cosy-1) + gradkimagy * siny;
++        dotprodim += gradkimagy * (cosy-1) - gradkrealy * siny;
++        dotprodre += gradkrealz * (cosz-1) + gradkimagz * sinz;
++        dotprodim += gradkimagz * (cosz-1) - gradkrealz * sinz;
++        if (fabs(norm)>1e-12) { kre0[idx] = dotprodre / norm; kim0[idx] = dotprodim / norm; }
++        else { kre0[idx] = 0; kim0[idx] = 0; }
++      }
++    };
++
++    if (ordered_fft::fft_fuse_v23_enabled() && Nx >= 1 && Ny >= 1 && Nz >= 1) {
++      // Single-OMP Fused 3*(3xfft3 + fourier_loop + ifft3) + scale/mean shift (16 fork/joins -> 1!)
++      auto& sc = ordered_fft::shared_fft_scratch23();
++      sc.ensure(static_cast<size_t>(volsz));
++      float* rt_p = sc.rt.data();
++      float* it_p = sc.it.data();
++      const float* gp = grad.fbegin();
++      float *kre0 = gradkre.nsfbegin(), *kre1 = kre0 + volsz, *kre2 = kre0 + 2 * volsz;
++      float *kim0 = gradkim.nsfbegin(), *kim1 = kim0 + volsz, *kim2 = kim0 + 2 * volsz;
++      float *w0 = newwarp.nsfbegin(), *w1 = w0 + volsz, *w2 = w0 + 2 * volsz;
++      double dt_fft = 0.0, dt_four = 0.0, dt_ifft = 0.0;
++      #pragma omp parallel
++      {
++        static thread_local std::vector<ordered_fft::Packed> fx, fy, fx2, fy2;
++        const bool is_m = (
++#ifdef _OPENMP
++            omp_get_thread_num() == 0
++#else
++            true
++#endif
++        );
++        for (int n = 0; n < 3; ++n) {
++          std::chrono::steady_clock::time_point t0, t1, t2;
++          if (is_m) t0 = std::chrono::steady_clock::now();
++          ordered_fft::forward_in_par(gp + (n * 3 + 0) * volsz, kre0, kim0, Nx, Ny, Nz, fx, fy, fx2, fy2);
++          ordered_fft::forward_in_par(gp + (n * 3 + 1) * volsz, kre1, kim1, Nx, Ny, Nz, fx, fy, fx2, fy2);
++          ordered_fft::forward_in_par(gp + (n * 3 + 2) * volsz, kre2, kim2, Nx, Ny, Nz, fx, fy, fx2, fy2);
++          if (is_m) {
++            t1 = std::chrono::steady_clock::now();
++            dt_fft += std::chrono::duration<double>(t1 - t0).count();
++          }
++          #pragma omp for collapse(2) schedule(static)
++          for (int z = 0; z < Nz; ++z) {
++            for (int y = 0; y < Ny; ++y) {
++              fourier_proj_row(z, y, kre0, kre1, kre2, kim0, kim1, kim2);
+             }
+           }
++          if (is_m) {
++            t2 = std::chrono::steady_clock::now();
++            dt_four += std::chrono::duration<double>(t2 - t1).count();
++          }
++          ordered_fft::inverse_in_par(kre0, kim0, rt_p, it_p, w0 + n * volsz, Nx, Ny, Nz, fx, fy, fx2, fy2);
++          if (is_m) {
++            dt_ifft += std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
++          }
+         }
++        #pragma omp for schedule(static)
++        for (int64_t idx = 0; idx < volsz; ++idx) {
++          w0[idx] = static_cast<float>(w0[idx] * dx) + mx;
++          w1[idx] = static_cast<float>(w1[idx] * dy) + my;
++          w2[idx] = static_cast<float>(w2[idx] * dz) + mz;
++        }
+       }
+-      // take IFFT to get the integrated gradient field
+-      volume<float> dummy1, dummy2;
+-      ShadowVolume<float> newwarpn(newwarp[n]);
+-      warpfns_ifft3(gradkre0,gradkim0,newwarpn);
++      topo_prof().fft3_s += dt_fft;
++      topo_prof().fft3_calls += 9;
++      topo_prof().fourier_loop_s += dt_four;
++      topo_prof().ifft3_s += dt_ifft;
++      topo_prof().ifft3_calls += 3;
++    } else {
++      for (int n=0; n<3; n++) {
++        ShadowVolume<float> gradkre0(gradkre[0]),gradkre1(gradkre[1]),gradkre2(gradkre[2]);
++        ShadowVolume<float> gradkim0(gradkim[0]),gradkim1(gradkim[1]),gradkim2(gradkim[2]);
++        auto _tf0 = std::chrono::steady_clock::now();
++        warpfns_fft3(grad[n*3+0],gradkre0,gradkim0);
++        warpfns_fft3(grad[n*3+1],gradkre1,gradkim1);
++        warpfns_fft3(grad[n*3+2],gradkre2,gradkim2);
++        auto _tf1 = std::chrono::steady_clock::now();
++        topo_prof().fft3_s += std::chrono::duration<double>(_tf1 - _tf0).count();
++        topo_prof().fft3_calls += 3;
++        float *kre0 = gradkre.nsfbegin(), *kre1 = kre0 + volsz, *kre2 = kre0 + 2 * volsz;
++        float *kim0 = gradkim.nsfbegin(), *kim1 = kim0 + volsz, *kim2 = kim0 + 2 * volsz;
++        #pragma omp parallel for collapse(2) schedule(static)
++        for (int z=0; z<Nz; z++) {
++          for (int y=0; y<Ny; y++) {
++            fourier_proj_row(z, y, kre0, kre1, kre2, kim0, kim1, kim2);
++          }
++        }
++        auto _ti0 = std::chrono::steady_clock::now();
++        topo_prof().fourier_loop_s += std::chrono::duration<double>(_ti0 - _tf1).count();
++        ShadowVolume<float> newwarpn(newwarp[n]);
++        warpfns_ifft3(gradkre0,gradkim0,newwarpn);
++        topo_prof().ifft3_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - _ti0).count();
++        topo_prof().ifft3_calls += 1;
++      }
++      float* w0 = newwarp.nsfbegin();
++      float* w1 = w0 + volsz;
++      float* w2 = w0 + 2 * volsz;
++      #pragma omp parallel for schedule(static)
++      for (int64_t idx = 0; idx < volsz; ++idx) {
++        w0[idx] = static_cast<float>(w0[idx] * dx) + mx;
++        w1[idx] = static_cast<float>(w1[idx] * dy) + my;
++        w2[idx] = static_cast<float>(w2[idx] * dz) + mz;
++      }
+     }
+-    // rescale newwarp by the voxel dimensions
+-    newwarp[0] *= grad.xdim();
+-    newwarp[1] *= grad.ydim();
+-    newwarp[2] *= grad.zdim();
+-    // adjust the mean values
+-    newwarp[0] += warpmeanx;
+-    newwarp[1] += warpmeany;
+-    newwarp[2] += warpmeanz;
+   }
+ 
+ 
+@@ -979,20 +1038,155 @@
+ 
+   }
+ 
++  static void limit_grad_sparse(volume4D<float>& grad, const std::vector<JacViol>& viols,
++                                float minJ, float maxJ)
++  {
++    Matrix J(3,3), Jnew(3,3), J0(3,3);
++    J0 = IdentityMatrix(3);
++    float alpha, detJ;
++    int xoff[4], yoff[4], zoff[4];
++    for (const auto& v : viols) {
++      get_jac_offset(v.jacnum, xoff, yoff, zoff);
++      for (int n1=1; n1<=3; n1++) {
++        for (int n2=1; n2<=3; n2++) {
++          J(n1,n2) = grad(v.x+xoff[n2], v.y+yoff[n2], v.z+zoff[n2], 3*n1+n2-4);
++        }
++      }
++      alpha = 0.0;
++      Jnew = J;
++      detJ = Jnew.Determinant();
++      int guard_it = 0;
++      while (((detJ > maxJ) || (detJ < minJ)) && alpha < 1.0f && guard_it++ < 100) {
++        alpha += 0.1;
++        if (alpha > 1.0) alpha = 1.0;
++        Jnew = (1 - alpha) * J + alpha * J0;
++        detJ = Jnew.Determinant();
++      }
++      alpha += 0.1;
++      if (alpha > 1.0) alpha = 1.0;
++      for (int n1=1; n1<=3; n1++) {
++        for (int n2=1; n2<=3; n2++) {
++          grad(v.x+xoff[n2], v.y+yoff[n2], v.z+zoff[n2], 3*n1+n2-4) =
++            (1 - alpha) * J(n1,n2) + alpha * J0(n1,n2);
++        }
++      }
++    }
++  }
++
+   void constrain_topology(volume4D<float>& warp, float minJ, float maxJ)
+   {
+     ColumnVector jstats(4);
+-    jstats=jacobian_quick_check(warp,minJ,maxJ);
+-    volume4D<float> grad, jvol;
++    std::vector<JacViol> viols;
++    auto _tj0 = std::chrono::steady_clock::now();
++    jacobian_check_sparse(warp, minJ, maxJ, jstats, viols);
++    topo_prof().jac_check_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - _tj0).count();
++    static volume4D<float> grad;
+     int n=1, maxit=10;
+     while ( (n++<maxit) && ( (jstats(3)>0.5) || (jstats(4)>0.5) ) ) {
+-      grad_calc(grad,warp);
+-      jacobian_check(jvol,jstats,warp,minJ,maxJ);
+-      // cout << "Jacobian stats of (min,max,#<min,#>max): "<<jstats.t()<<endl;
+-      limit_grad(grad,jvol,minJ,maxJ);
+-      integrate_gradient_field(warp,grad,warp[0].mean(),warp[1].mean(),warp[2].mean());
+-      jstats=jacobian_quick_check(warp,minJ,maxJ);
+-      // cout << "Jacobian quick stats of (min,max,#<min,#>max): "<<jstats.t()<<endl;
++      topo_prof().topo_iters += 1;
++      topo_prof().total_viols += static_cast<long long>(viols.size());
++      auto _t0 = std::chrono::steady_clock::now();
++      grad_calc(grad, warp);
++      auto _t1 = std::chrono::steady_clock::now();
++      limit_grad_sparse(grad, viols, minJ, maxJ);
++      auto _t2 = std::chrono::steady_clock::now();
++      float wm[3] = {0.0f, 0.0f, 0.0f};
++      {
++        // Guarded 8-core AVX-512 f32 mean enclosure (@guarded_f32_mean_enclosure_exact [live])
++        const int64_t volsz = int64_t(warp.xsize()) * warp.ysize() * warp.zsize();
++        const float* wp = warp.fbegin();
++        const double denom = (volsz > 1) ? double(volsz) : 1.0;
++        const bool rn_ok = ordered_fft::fp_env_rn_ok() && ordered_fft::fft_fuse_v23_enabled();
++        bool fast_ok[3] = {false, false, false};
++        if (rn_ok && volsz > 0) {
++          double s_par[3] = {0.0, 0.0, 0.0};
++          double a_par[3] = {0.0, 0.0, 0.0};
++          int all_fin[3] = {1, 1, 1};
++          #pragma omp parallel
++          {
++            double ls[3] = {0.0, 0.0, 0.0}, la[3] = {0.0, 0.0, 0.0};
++            int lf[3] = {1, 1, 1};
++#if defined(__AVX512F__)
++            const __m512d vabs = _mm512_castsi512_pd(_mm512_set1_epi64(0x7FFFFFFFFFFFFFFFULL));
++            __m512d vs0 = _mm512_setzero_pd(), vs1 = _mm512_setzero_pd(), vs2 = _mm512_setzero_pd();
++            __m512d va0 = _mm512_setzero_pd(), va1 = _mm512_setzero_pd(), va2 = _mm512_setzero_pd();
++            const int64_t n8 = volsz & ~int64_t(7);
++            #pragma omp for schedule(static) nowait
++            for (int64_t idx = 0; idx < n8; idx += 8) {
++              const __m512d d0 = _mm512_cvtps_pd(_mm256_loadu_ps(wp + idx));
++              const __m512d d1 = _mm512_cvtps_pd(_mm256_loadu_ps(wp + volsz + idx));
++              const __m512d d2 = _mm512_cvtps_pd(_mm256_loadu_ps(wp + 2 * volsz + idx));
++              vs0 = _mm512_add_pd(vs0, d0); va0 = _mm512_add_pd(va0, _mm512_and_pd(d0, vabs));
++              vs1 = _mm512_add_pd(vs1, d1); va1 = _mm512_add_pd(va1, _mm512_and_pd(d1, vabs));
++              vs2 = _mm512_add_pd(vs2, d2); va2 = _mm512_add_pd(va2, _mm512_and_pd(d2, vabs));
++            }
++            alignas(64) double ts[8], ta[8];
++            auto hsum = [&](__m512d v, __m512d a, int c) {
++              _mm512_store_pd(ts, v); _mm512_store_pd(ta, a);
++              for (int l = 0; l < 8; ++l) {
++                if (!std::isfinite(ts[l]) || !std::isfinite(ta[l])) lf[c] = 0;
++                ls[c] += ts[l]; la[c] += ta[l];
++              }
++            };
++            hsum(vs0, va0, 0); hsum(vs1, va1, 1); hsum(vs2, va2, 2);
++            #pragma omp single nowait
++            {
++              for (int64_t idx = n8; idx < volsz; ++idx) {
++                for (int c = 0; c < 3; ++c) {
++                  const double v = double(wp[c * volsz + idx]);
++                  if (!std::isfinite(v)) lf[c] = 0;
++                  ls[c] += v; la[c] += std::fabs(v);
++                }
++              }
++            }
++#else
++            #pragma omp for schedule(static)
++            for (int64_t idx = 0; idx < volsz; ++idx) {
++              for (int c = 0; c < 3; ++c) {
++                const double v = double(wp[c * volsz + idx]);
++                if (!std::isfinite(v)) lf[c] = 0;
++                ls[c] += v; la[c] += std::fabs(v);
++              }
++            }
++#endif
++            #pragma omp critical
++            {
++              for (int c = 0; c < 3; ++c) { s_par[c] += ls[c]; a_par[c] += la[c]; all_fin[c] &= lf[c]; }
++            }
++          }
++          constexpr double kU = 1.1102230246251565e-16;
++          for (int c = 0; c < 3; ++c) {
++            if (all_fin[c] && std::isfinite(s_par[c]) && std::isfinite(a_par[c])) {
++              const double q = s_par[c] / denom;
++              const double eps_s = (4.0 * double(volsz) * kU) * a_par[c] + 1e-300;
++              const double eps_q = (eps_s / denom) + 8.0 * kU * std::fabs(q);
++              const float lo = static_cast<float>(q - eps_q);
++              const float hi = static_cast<float>(q + eps_q);
++              if (std::isfinite(lo) && std::memcmp(&lo, &hi, sizeof(float)) == 0) {
++                wm[c] = lo;
++                fast_ok[c] = true;
++              }
++            }
++          }
++        }
++        if (!fast_ok[0] || !fast_ok[1] || !fast_ok[2]) {
++          #pragma omp parallel for schedule(static)
++          for (int c = 0; c < 3; ++c) {
++            if (fast_ok[c]) continue;
++            const float* pc = wp + c * volsz;
++            double s = 0.0;
++            for (int64_t idx = 0; idx < volsz; ++idx) s += double(pc[idx]);
++            wm[c] = static_cast<float>(s / denom);
++          }
++        }
++      }
++      integrate_gradient_field(warp, grad, wm[0], wm[1], wm[2]);
++      auto _t3 = std::chrono::steady_clock::now();
++      jacobian_check_sparse(warp, minJ, maxJ, jstats, viols);
++      auto _t4 = std::chrono::steady_clock::now();
++      topo_prof().grad_calc_s += std::chrono::duration<double>(_t1 - _t0).count();
++      topo_prof().limit_grad_s += std::chrono::duration<double>(_t2 - _t1).count();
++      topo_prof().jac_check_s += std::chrono::duration<double>(_t4 - _t3).count();
+     }
+   }
+ 
+--- a/fnirt_file_reader.cpp
++++ b/fnirt_file_reader.cpp
+@@ -1,3 +1,6 @@
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ // Definitions of class used to decode and
+ // read files written by fnirt, and potentially
+ // by other pieces of software as long as they
+@@ -85,6 +88,10 @@
+ #include "basisfield/dctfield.h"
+ #include "warpfns.h"
+ #include "fnirt_file_reader.h"
++#include "direct_sell_hessian.h"
++#ifdef _OPENMP
++#include <omp.h>
++#endif
+ 
+ using namespace std;
+ using namespace NEWMAT;
+@@ -474,15 +481,17 @@
+                        const NEWMAT::Matrix&           aff,
+                        volume<float>&                  jac)
+ {
+-  std::shared_ptr<ColumnVector>  dxdx = dx.Get(BASISFIELD::FieldIndex(1));
+-  std::shared_ptr<ColumnVector>  dxdy = dx.Get(BASISFIELD::FieldIndex(2));
+-  std::shared_ptr<ColumnVector>  dxdz = dx.Get(BASISFIELD::FieldIndex(3));
+-  std::shared_ptr<ColumnVector>  dydx = dy.Get(BASISFIELD::FieldIndex(1));
+-  std::shared_ptr<ColumnVector>  dydy = dy.Get(BASISFIELD::FieldIndex(2));
+-  std::shared_ptr<ColumnVector>  dydz = dy.Get(BASISFIELD::FieldIndex(3));
+-  std::shared_ptr<ColumnVector>  dzdx = dz.Get(BASISFIELD::FieldIndex(1));
+-  std::shared_ptr<ColumnVector>  dzdy = dz.Get(BASISFIELD::FieldIndex(2));
+-  std::shared_ptr<ColumnVector>  dzdz = dz.Get(BASISFIELD::FieldIndex(3));
++  if (direct_hessian::fused_deffield2jacobian(dx, dy, dz, aff, jac)) return;
++  std::shared_ptr<ColumnVector> dxdx, dxdy, dxdz, dydx, dydy, dydz, dzdx, dzdy, dzdz;
++  #pragma omp parallel sections
++  {
++    #pragma omp section
++    { dxdx = dx.Get(BASISFIELD::FieldIndex(1)); dxdy = dx.Get(BASISFIELD::FieldIndex(2)); dxdz = dx.Get(BASISFIELD::FieldIndex(3)); }
++    #pragma omp section
++    { dydx = dy.Get(BASISFIELD::FieldIndex(1)); dydy = dy.Get(BASISFIELD::FieldIndex(2)); dydz = dy.Get(BASISFIELD::FieldIndex(3)); }
++    #pragma omp section
++    { dzdx = dz.Get(BASISFIELD::FieldIndex(1)); dzdy = dz.Get(BASISFIELD::FieldIndex(2)); dzdz = dz.Get(BASISFIELD::FieldIndex(3)); }
++  }
+ 
+   /*
+   volume4D<float>  out(dx.FieldSz_x(),dx.FieldSz_y(),dx.FieldSz_z(),9);
+@@ -497,18 +506,24 @@
+   double a11=iaff(1,1), a21=iaff(2,1), a31=iaff(3,1);
+   double a12=iaff(1,2), a22=iaff(2,2), a32=iaff(3,2);
+   double a13=iaff(1,3), a23=iaff(2,3), a33=iaff(3,3);
+-  for (unsigned int indx=0, k=0; k<dx.FieldSz_z(); k++) {
+-    for (unsigned int j=0; j<dx.FieldSz_y(); j++) {
+-      for (unsigned int i=0; i<dx.FieldSz_x(); i++) {
+-	jac(i,j,k) = (a11+(1.0/dx.Vxs_x())*dxdx->element(indx)) * (a22+(1.0/dy.Vxs_y())*dydy->element(indx)) * (a33+(1.0/dz.Vxs_z())*dzdz->element(indx));
+-        jac(i,j,k) += (a12+(1.0/dx.Vxs_y())*dxdy->element(indx)) * (a23+(1.0/dy.Vxs_z())*dydz->element(indx)) * (a31+(1.0/dz.Vxs_x())*dzdx->element(indx));
+-	jac(i,j,k) += (a13+(1.0/dx.Vxs_z())*dxdz->element(indx)) * (a21+(1.0/dy.Vxs_x())*dydx->element(indx)) * (a32+(1.0/dz.Vxs_y())*dzdy->element(indx));
+-        jac(i,j,k) -= (a31+(1.0/dz.Vxs_x())*dzdx->element(indx)) * (a22+(1.0/dy.Vxs_y())*dydy->element(indx)) * (a13+(1.0/dx.Vxs_z())*dxdz->element(indx));
+-        jac(i,j,k) -= (a32+(1.0/dz.Vxs_y())*dzdy->element(indx)) * (a23+(1.0/dy.Vxs_z())*dydz->element(indx)) * (a11+(1.0/dx.Vxs_x())*dxdx->element(indx));
+-        jac(i,j,k) -= (a33+(1.0/dz.Vxs_z())*dzdz->element(indx)) * (a21+(1.0/dy.Vxs_x())*dydx->element(indx)) * (a12+(1.0/dx.Vxs_y())*dxdy->element(indx));
+-	indx++;
+-      }
+-    }
++  const unsigned int nx = dx.FieldSz_x(), ny = dx.FieldSz_y(), nz = dx.FieldSz_z();
++  const double inv_dx_x = 1.0/dx.Vxs_x(), inv_dx_y = 1.0/dx.Vxs_y(), inv_dx_z = 1.0/dx.Vxs_z();
++  const double inv_dy_x = 1.0/dy.Vxs_x(), inv_dy_y = 1.0/dy.Vxs_y(), inv_dy_z = 1.0/dy.Vxs_z();
++  const double inv_dz_x = 1.0/dz.Vxs_x(), inv_dz_y = 1.0/dz.Vxs_y(), inv_dz_z = 1.0/dz.Vxs_z();
++  const double *p_dxdx = dxdx->Store(), *p_dxdy = dxdy->Store(), *p_dxdz = dxdz->Store();
++  const double *p_dydx = dydx->Store(), *p_dydy = dydy->Store(), *p_dydz = dydz->Store();
++  const double *p_dzdx = dzdx->Store(), *p_dzdy = dzdy->Store(), *p_dzdz = dzdz->Store();
++  float* p_jac = jac.nsfbegin();
++  const size_t total = size_t(nx) * ny * nz;
++  #pragma omp parallel for schedule(static)
++  for (size_t indx = 0; indx < total; ++indx) {
++    float v = static_cast<float>((a11 + inv_dx_x * p_dxdx[indx]) * (a22 + inv_dy_y * p_dydy[indx]) * (a33 + inv_dz_z * p_dzdz[indx]));
++    v = static_cast<float>(double(v) + (a12 + inv_dx_y * p_dxdy[indx]) * (a23 + inv_dy_z * p_dydz[indx]) * (a31 + inv_dz_x * p_dzdx[indx]));
++    v = static_cast<float>(double(v) + (a13 + inv_dx_z * p_dxdz[indx]) * (a21 + inv_dy_x * p_dydx[indx]) * (a32 + inv_dz_y * p_dzdy[indx]));
++    v = static_cast<float>(double(v) - (a31 + inv_dz_x * p_dzdx[indx]) * (a22 + inv_dy_y * p_dydy[indx]) * (a13 + inv_dx_z * p_dxdz[indx]));
++    v = static_cast<float>(double(v) - (a32 + inv_dz_y * p_dzdy[indx]) * (a23 + inv_dy_z * p_dydz[indx]) * (a11 + inv_dx_x * p_dxdx[indx]));
++    v = static_cast<float>(double(v) - (a33 + inv_dz_z * p_dzdz[indx]) * (a21 + inv_dy_x * p_dydx[indx]) * (a12 + inv_dx_y * p_dxdy[indx]));
++    p_jac[indx] = v;
+   }
+ }
+ 
+@@ -623,20 +638,29 @@
+   if (indx > 2) throw FnirtFileReaderException("add_affine_part: indx out of range");
+   if ((aff-IdentityMatrix(4)).MaximumAbsoluteValue() > 1e-6) {
+     Matrix        M = (aff.i() - IdentityMatrix(4)) * warps.sampling_mat();
+-    ColumnVector  mr(4);
+-    for (unsigned int i=1; i<=4; i++) mr(i) = M(indx+1,i);
+-    ColumnVector  xv(4);
+-    int zs = warps.zsize(), ys = warps.ysize(), xs = warps.xsize();
+-    xv(4) = 1.0;
+-    for (int z=0; z<zs; z++) {
+-      xv(3) = double(z);
+-      for (int y=0; y<ys; y++) {
+-        xv(2) = double(y);
+-        for (int x=0; x<xs; x++) {
+-          xv(1) = double(x);
+-          if (add) warps(x,y,z) += DotProduct(mr,xv);
+-          else warps(x,y,z) -= DotProduct(mr,xv);
+-	}
++    const double m1 = M(indx+1, 1), m2 = M(indx+1, 2), m3 = M(indx+1, 3), m4 = M(indx+1, 4);
++    const int zs = warps.zsize(), ys = warps.ysize(), xs = warps.xsize();
++    const size_t plane = size_t(xs) * ys;
++    float* wp = warps.nsfbegin();
++    #pragma omp parallel for collapse(2) schedule(static)
++    for (int z = 0; z < zs; ++z) {
++      for (int y = 0; y < ys; ++y) {
++        const double my = m2 * double(y);
++        const double mz = m3 * double(z);
++        const double v2 = (0.0 + my) + m4;
++        float* row = wp + size_t(z) * plane + size_t(y) * xs;
++        if (add) {
++          for (int x = 0; x < xs; ++x) {
++            // Exact Armadillo op_dot::direct_dot_arma 2-accumulator order: ((0.0 + m1*x) + m3*z) + ((0.0 + m2*y) + m4*1.0)
++            const double dp = ((0.0 + m1 * double(x)) + mz) + v2;
++            row[x] = static_cast<float>(double(row[x]) + dp);
++          }
++        } else {
++          for (int x = 0; x < xs; ++x) {
++            const double dp = ((0.0 + m1 * double(x)) + mz) + v2;
++            row[x] = static_cast<float>(double(row[x]) - dp);
++          }
++        }
+       }
+     }
+   }

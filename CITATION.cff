@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use lossless-fast-fsl, please cite the software and the version you used."
+title: "lossless-fast-fsl: Bit-exact CPU acceleration for FSL voxel-based morphometry"
+type: software
+authors:
+  - family-names: Yin
+    given-names: Don
+    orcid: "https://orcid.org/0000-0002-8971-1057"
+    email: "dy323@cam.ac.uk"
+    affiliation: "Department of Clinical Neurosciences, University of Cambridge"
+  - family-names: Tsvetanov
+    given-names: Kamen A.
+    affiliation: "Department of Clinical Neurosciences, University of Cambridge"
+repository-code: "https://github.com/Don-Yin/lossless-fast-fsl"
+url: "https://github.com/Don-Yin/lossless-fast-fsl"
+doi: "10.5281/zenodo.25696685"
+version: "1.0.0"
+date-released: "2026-12-27"
+abstract: >-
+  Standalone C++17 / AVX-512 bit-exact CPU acceleration of tissue segmentation,
+  affine and nonlinear registration, and grey matter modulation and smoothing
+  against FSL 6.0.7.18. Verified across 16 multi-site scans from the public IXI
+  dataset (14.5x equal-core throughput on 8 physical cores; 702/702 images 0-bit
+  exact), three 1 mm reference templates, and clean-build end-to-end CLI checks
+  with zero contracted FMA instructions. Original standalone code is MIT-licensed;
+  FSL 6.0.7.18 patches and integrated builds are governed by the non-commercial
+  University of Oxford FSL Licence (LICENCE.FSL).
+keywords:
+  - voxel-based morphometry
+  - magnetic resonance imaging
+  - FSL
+  - floating-point reproducibility
+  - AVX-512

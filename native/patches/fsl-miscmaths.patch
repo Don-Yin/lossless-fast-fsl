@@ -1,0 +1,19 @@
+--- a/nonlin.cpp
++++ b/nonlin.cpp
+@@ -77,6 +77,7 @@
+ #include "bfmatrix.h"
+ #include "nonlin.h"
+ #include "Simplex.h"
++#include "ordered-sell-fsl.h"
+ 
+ using namespace std;
+ using namespace NEWMAT;
+@@ -425,7 +426,7 @@
+     double ncf = 0.0;
+     bool inv_fail = false;  // Signals failure of equation solving
+     try {
+-      step = -H->SolveForx(g,SYM_POSDEF,p.EquationSolverTol(),p.EquationSolverMaxIter());
++      step = -ordered_bf_solve(*H,g,p.EquationSolverTol(),p.EquationSolverMaxIter());
+       ncf = cfo.cf(p.Par()+step);
+     }
+     catch(...) {
