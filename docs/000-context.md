@@ -21,26 +21,26 @@ All arithmetic uses IEEE 754 round-to-nearest, ties-to-even, compiled with `-fno
 
 ## Two 1-ULP edge cases identified on clinical hospital MRI
 
-Expanding validation from axis-aligned 1 mm templates to multi-site clinical IXI scans identified two 1-ULP discrepancies that went undetected across all 24 template runs:
+Expanding validation from axis-aligned 1 mm templates to multi-site clinical IXI scans identified two 1-ULP discrepancies that went undetected across all 27 template runs:
 
 1. **Oblique scanner `qform` quaternion round-trip (`IXI002-Guys-0828`).** Axis-aligned MNI152 and OMM-1 templates have diagonal `qform` matrices, masking the `quatern -> mat44 -> quatern` conversion performed internally by FSL's `NewNifti` library when saving FAST outputs. On oblique clinical scans, copying the input header verbatim differed by **1 ULP** in `quatern_b` (`0xB2A1A1A7` vs original `0xB2A1A1A6`, `XOR = 0x00000001`, `max |Δ qform| = 4.26 × 10⁻¹⁵`) even while all 9,830,400 voxel words matched bitwise identically. Applying FSL's exact `NewNifti` round-trip (10 µs) brought every header across all 16 IXI scans to `0.0` exact parity.
 2. **Six-decimal rounding midpoint crossing (`IXI012-HH-1211`).** Original `fslstats` computes the warp-summary mean (`.msf`) in `double` precision (`3.316303570`, formatting as `3.316304`). Narrowing that intermediate to `float32` yielded `3.316303492`: a shift of `7.8 × 10⁻⁸`, sufficient to cross the `3.316303500` rounding midpoint on `IXI012` and output `3.316303` (`Δ = −10⁻⁶`). Preserving `double` precision resolved the discrepancy across all 16 scans.
 
 ## Equal-core timing measurements
 
-![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 40.6 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
+![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 39.2 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
 
 All timings ran on the same **eight physical Intel Cascade Lake cores on one socket** (no hardware threads). Our primary cohort comprises **16 adult T1 scans from the public IXI dataset** (CC BY-SA 3.0): six from Guy's Hospital (1.5 T Philips), five from Hammersmith Hospital (3 T Philips) and five from the Institute of Psychiatry (1.5 T GE), chosen by pre-specified deterministic quotas. Both pipelines received identical skull-stripped inputs prepared outside the timer with `fslreorient2std` and `bet -f 0.4 -R`.
 
 Every speedup comparison matches core budgets directly (8 cores against 8 cores, or 1 core against 1 core):
 
 - **Original FSL 6.0.7.18 (`8×1` simultaneous on 8 cores):** `586.66 ± 76.84 s` per scan = **73.33 s/brain** steady-state (`FAST 204.11 s`, `FLIRT 34.89 s`, `FNIRT 346.40 s`, `Post 1.26 s`; two-wave compute makespan `92.27 s/brain`; peak RSS `1,120 MB`).
-- **`lossless-fast-fsl` `8×1` (8 simultaneous 1-core workers on 8 cores):** `40.57 ± 3.49 s` per scan = **5.07 s/brain** steady-state, a **14.46× measured equal-core speedup** (Guy's `13.82×`, Hammersmith `15.36×`, IOP `14.30×`; two-wave compute makespan `5.88 s/brain` = `15.69×`; peak RSS `765 MB`).
-- **`lossless-fast-fsl` `4×2` (4 simultaneous 2-core workers on 8 cores):** `20.87 ± 2.07 s` per scan = **5.22 s/brain** steady-state, a **14.05× measured equal-core speedup** (four-wave compute makespan `5.81 s/brain` = `15.87×`; peak RSS `852 MB`).
-- **`lossless-fast-fsl` `1×8` (1 scan on all 8 cores for low-latency processing):** **5.82 ± 0.47 s** per scan (range `5.22–6.98 s`; `FAST 0.70 s`, `FLIRT 1.49 s`, `FNIRT 3.56 s`, `Post 0.059 s`; peak RSS `856 MB`), a **12.61× measured equal-core speedup** over `8×1` original FSL (`73.33 s/brain`). Dedicating all eight cores to one scan cuts single-scan latency `6.98×` relative to `8×1` (`40.57 s`) for `14.7%` additional core-seconds per brain.
-- **Socket contention (`1×1` isolated check, `n = 6`, two per hospital):** isolated single-core accelerated runs averaged `37.35 ± 4.74 s` (`15.76×` vs `8×1` original FSL on those six scans), measuring `+10.4%` socket contention on the matched six scans when filling all eight cores. On `IXI002`, isolated single-core original FSL took `563.56 s` vs `577.73 s` in `8×1` (`+2.5%`), while isolated `1×1` accelerated took `37.05 s` (`15.21×` isolated 1-core vs 1-core).
+- **`lossless-fast-fsl` `8×1` (8 simultaneous 1-core workers on 8 cores):** `39.25 ± 3.75 s` per scan = **4.91 s/brain** steady-state, a **14.95× measured equal-core speedup** (Guy's `14.27×`, Hammersmith `15.62×`, IOP `15.05×`; two-wave compute makespan `5.76 s/brain` = `16.01×`; peak RSS `702 MB`).
+- **`lossless-fast-fsl` `4×2` (4 simultaneous 2-core workers on 8 cores):** `20.33 ± 1.98 s` per scan = **5.08 s/brain** steady-state, a **14.43× measured equal-core speedup** (four-wave compute makespan `5.66 s/brain` = `16.31×`; peak RSS `562 MB`).
+- **`lossless-fast-fsl` `1×8` (1 scan on all 8 cores for low-latency processing):** **5.81 ± 0.47 s** per scan (range `5.25–7.04 s`; `FAST 0.81 s`, `FLIRT 1.41 s`, `FNIRT 3.47 s`, `Post 0.082 s`; peak RSS `565 MB`), a **12.63× measured equal-core speedup** over `8×1` original FSL (`73.33 s/brain`). Dedicating all eight cores to one scan cuts single-scan latency `6.76×` relative to `8×1` (`39.25 s`) for `18.4%` additional core-seconds per brain.
+- **Socket contention (`1×1` isolated check, `n = 6`, two per hospital):** isolated single-core accelerated runs averaged `36.22 ± 4.45 s` (`16.25×` vs `8×1` original FSL on those six scans), measuring `+10.6%` socket contention on the matched six scans when filling all eight cores. On `IXI002`, isolated single-core original FSL took `563.56 s` vs `577.73 s` in `8×1` (`+2.5%`), while isolated `1×1` accelerated took `35.61 s` (`15.83×` isolated 1-core vs 1-core).
 
-As a secondary reference on three isotropic 1 mm brains (MNI152, a warped, biased and cropped MNI152 variant, and Oxford-MM-1), single-core time fell from `551.32 s` to `31.07 s` (**17.74×** equal-core), and eight-core latency averaged `4.79 s` (**14.38×** equal-core; synchronous writes `4.83 s`, forced full decompression `4.92 s`).
+As a secondary reference on three isotropic 1 mm brains (MNI152, a warped, biased and cropped MNI152 variant, and Oxford-MM-1), single-core time fell from `551.32 s` to `30.00 s` (**18.37×** equal-core), and eight-core latency averaged `4.63 s` (**14.88×** equal-core; forced full decompression `4.84 s`).
 
 ## Standalone C++17 CLI and build boundary
 

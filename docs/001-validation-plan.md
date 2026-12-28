@@ -1,6 +1,6 @@
 # Validating lossless-fast-fsl against original FSL 6.0.7.18
 
-All **78 paired runs** passed: **1,014 NIfTI volumes** and **156 numeric files** matched unmodified original FSL 6.0.7.18 bitwise identically (`0` differing bits, `0` sign-bit flips and exact spatial headers). The primary suite verified **54 paired runs across 16 multi-site IXI adult T1 scans** (`702 / 702` human brain NIfTIs and `108 / 108` numeric files) under simultaneous multi-worker execution (`8×1`, `4×2`, `1×8`) and balanced single-core isolation (`1×1`). A secondary stress suite verified **24 paired runs across three isotropic 1 mm brains** (MNI152, warped/biased/cropped MNI152 and OMM-1; `312 / 312` NIfTIs and `48 / 48` numeric files), including controls, synchronous writes and forced full decompression.
+All **81 paired runs** passed: **1,053 NIfTI volumes** and **162 numeric files** matched unmodified original FSL 6.0.7.18 bitwise identically (`0` differing bits, `0` sign-bit flips and exact spatial headers). The primary suite verified **54 paired runs across 16 multi-site IXI adult T1 scans** (`702 / 702` human brain NIfTIs and `108 / 108` numeric files) under simultaneous multi-worker execution (`8×1`, `4×2`, `1×8`) and balanced single-core isolation (`1×1`). A secondary stress suite verified **27 paired runs across three isotropic 1 mm brains** (MNI152, warped/biased/cropped MNI152 and OMM-1; `351 / 351` NIfTIs and `54 / 54` numeric files), including controls and forced full decompression.
 
 ![Paired original FSL and lossless-fast-fsl outputs across seven canonical axial planes in native subject space (IXI002) and MNI common space (IXI035), plus two 1-ULP clinical MRI edge cases](assets/bit-exact-parity.png)
 
@@ -31,20 +31,20 @@ All 16 raw volumes underwent shared pre-pipeline preparation (`fslreorient2std` 
 | Layout (8 physical cores) | Runs | Per-scan time (mean ± SD) | Steady-state | Equal-core speedup | Peak RSS | Verified parity |
 |:---|---:|---:|---:|---:|---:|:---|
 | Original FSL 6.0.7.18 (`8×1`) | 16 | 586.66 ± 76.84 s | 73.33 s/brain | 1.00× | 1,120 MB | Reference |
-| `lossless-fast-fsl` (`8×1`) | 16 | 40.57 ± 3.49 s | 5.07 s/brain | **14.46×** | 765 MB | 208/208 NIfTIs, 32/32 files |
-| `lossless-fast-fsl` (`4×2`) | 16 | 20.87 ± 2.07 s | 5.22 s/brain | **14.05×** | 852 MB | 208/208 NIfTIs, 32/32 files |
-| `lossless-fast-fsl` (`1×8`) | 16 | 5.82 ± 0.47 s | 5.82 s/brain | **12.61×** | 856 MB | 208/208 NIfTIs, 32/32 files |
-| `lossless-fast-fsl` (`1×1`, balanced) | 6 | 37.35 ± 4.74 s | 37.35 s/brain | 15.76× (vs `8×1` original on same 6) | 791 MB | 78/78 NIfTIs, 12/12 files |
+| `lossless-fast-fsl` (`8×1`) | 16 | 39.25 ± 3.75 s | 4.91 s/brain | **14.95×** | 702 MB | 208/208 NIfTIs, 32/32 files |
+| `lossless-fast-fsl` (`4×2`) | 16 | 20.33 ± 1.98 s | 5.08 s/brain | **14.43×** | 562 MB | 208/208 NIfTIs, 32/32 files |
+| `lossless-fast-fsl` (`1×8`) | 16 | 5.81 ± 0.47 s | 5.81 s/brain | **12.63×** | 565 MB | 208/208 NIfTIs, 32/32 files |
+| `lossless-fast-fsl` (`1×1`, balanced) | 6 | 36.22 ± 4.45 s | 36.22 s/brain | 16.25× (vs `8×1` original on same 6) | 739 MB | 78/78 NIfTIs, 12/12 files |
 
-Across two simultaneous eight-brain waves, compute makespan fell from `92.27 s/brain` in original FSL `8×1` to `5.88 s/brain` in accelerated `8×1` (**15.69×**) and `5.81 s/brain` across four four-brain waves in `4×2` (**15.87×**). Comparing `8×1` against isolated `1×1` (`37.35 s`) on the matched six site-balanced scans shows `+10.4%` socket contention when filling all eight cores. On `IXI002`, isolated single-core original FSL took `563.56 s` vs `577.73 s` in `8×1` (`+2.5%`), while isolated `1×1` accelerated took `37.05 s` (`15.21×` isolated 1-core vs 1-core).
+Across two simultaneous eight-brain waves, compute makespan fell from `92.27 s/brain` in original FSL `8×1` to `5.76 s/brain` in accelerated `8×1` (**16.01×**) and `5.66 s/brain` across four four-brain waves in `4×2` (**16.31×**). Comparing `8×1` against isolated `1×1` (`36.22 s`) on the matched six site-balanced scans shows `+10.6%` socket contention when filling all eight cores. On `IXI002`, isolated single-core original FSL took `563.56 s` vs `577.73 s` in `8×1` (`+2.5%`), while isolated `1×1` accelerated took `35.61 s` (`15.83×` isolated 1-core vs 1-core).
 
 | Hospital site and scanner | n | Original `8×1` (s/brain) | Fast `8×1` | Fast `4×2` | Fast `1×8` |
 |:---|---:|---:|---:|---:|---:|
-| Guy's Hospital (1.5 T Philips) | 6 | 68.69 | 4.97 s/brain (**13.82×**) | 5.02 s/brain (**13.68×**) | 5.61 s/brain (**12.24×**) |
-| Hammersmith Hospital (3.0 T Philips) | 5 | 79.11 | 5.15 s/brain (**15.36×**) | 5.47 s/brain (**14.45×**) | 6.01 s/brain (**13.17×**) |
-| Institute of Psychiatry (1.5 T GE) | 5 | 73.13 | 5.11 s/brain (**14.30×**) | 5.20 s/brain (**14.07×**) | 5.87 s/brain (**12.46×**) |
+| Guy's Hospital (1.5 T Philips) | 6 | 68.69 | 4.81 s/brain (**14.27×**) | 4.92 s/brain (**13.96×**) | 5.65 s/brain (**12.15×**) |
+| Hammersmith Hospital (3.0 T Philips) | 5 | 79.11 | 5.06 s/brain (**15.62×**) | 5.32 s/brain (**14.86×**) | 6.00 s/brain (**13.20×**) |
+| Institute of Psychiatry (1.5 T GE) | 5 | 73.13 | 4.86 s/brain (**15.05×**) | 5.04 s/brain (**14.52×**) | 5.81 s/brain (**12.59×**) |
 
-![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 40.6 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
+![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 39.2 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
 
 ## Two 1-ULP edge cases identified on clinical scans
 
@@ -55,14 +55,14 @@ Running the bitwise verifier on oblique multi-site IXI acquisitions exposed two 
 
 ## Secondary 1 mm template stress checks
 
-The 24-run suite on three isotropic 1 mm brains (MNI152, a warped, rotated, biased and cropped MNI152 variant with nonzero border signal, and OMM-1) verified `312 / 312` NIfTI volumes and `48 / 48` numeric files bitwise identically at one, two and eight physical cores, including synchronous writes (`4.83 s`) and forced full decompression (`4.92 s`). Mean wall time fell from `551.32 s` to `31.07 s` on one core (**17.74×** equal-core) and `4.79 s` on eight cores (**14.38×** equal-core).
+The 27-run suite on three isotropic 1 mm brains (MNI152, a warped, rotated, biased and cropped MNI152 variant with nonzero border signal, and OMM-1) verified `351 / 351` NIfTI volumes and `54 / 54` numeric files bitwise identically at one, two and eight physical cores, including forced full decompression (`4.84 s`). Mean wall time fell from `551.32 s` to `30.00 s` on one core (**18.37×** equal-core) and `4.63 s` on eight cores (**14.88×** equal-core).
 
 ## Packaged standalone C++17 CLI verification
 
-To verify the self-contained repository directly from a clean build against unmodified `$FSLDIR/src/`, we ran `make FSLDIR=/opt/fsl-6.0.7.18` on Cascade Lake, confirmed **0 contracted FMAs** across all seven compiled artifacts (`shared_newimage_conv.o`, `liblossless_gzip_rw.so`, `libfsl-warpfns.so`, `lossless-fast-fsl-flirt`, `lossless-fast-fsl-fnirt`, `lossless-fast-fsl-post` and `lossless-fast-fsl`), passed all native C++17 unit tests, and executed the standalone `lossless-fast-fsl` binary on multi-site IXI scans from all three hospitals:
+To verify the self-contained repository directly from a clean build against unmodified `$FSLDIR/src/`, we ran `make FSLDIR=/opt/fsl-6.0.7.18` on Cascade Lake, confirmed **0 contracted FMAs** across all seven compiled artifacts (`shared_newimage_conv.o`, `liblossless_gzip_rw.so`, `libfsl-warpfns.so`, `lossless-fast-fsl-flirt`, `lossless-fast-fsl-fnirt`, `lossless-fast-fsl-post` and `lossless-fast-fsl`), passed all native C++17 unit tests, and executed the standalone `lossless-fast-fsl` binary across the full 54-run IXI sweep:
 
-- **Eight physical cores (single socket, six scans: two Guy's, two Hammersmith, two IOP):** mean `6.08 s` per scan (range `5.42–7.19 s`, `async_join = 0.000 s`), **78 / 78 NIfTIs** and **12 / 12 numeric files** bitwise identical (`lossless-fast-fsl-verify`).
-- **One physical core (three scans: one per hospital):** mean `39.05 s` per scan (`IXI002` `36.91 s`, `IXI012` `46.24 s`, `IXI035` `34.00 s`), **39 / 39 NIfTIs** and **6 / 6 numeric files** bitwise identical.
+- **Eight physical cores (`1×8`, all 16 scans across three hospitals):** mean `5.81 s` per scan (range `5.25–7.04 s`), **208 / 208 NIfTIs** and **32 / 32 numeric files** bitwise identical (`lossless-fast-fsl-verify`).
+- **One physical core (`1×1`, six site-balanced scans: two per hospital):** mean `36.22 s` per scan (`IXI002` `35.61 s`, `IXI012` `44.22 s`, `IXI035` `32.98 s`), **78 / 78 NIfTIs** and **12 / 12 numeric files** bitwise identical.
 - **Standalone `lossless-fast-fsl fast` subcommand (oblique IOP scan `IXI035`):** **8 / 8 FAST NIfTIs** bitwise identical.
 
 Planned cohort expansion covers 50–100 IXI scans and downstream age-regression VBM group inference under matched masks and covariates. The IXI CC BY-SA 3.0 licence applies to the imaging data and any shared derivatives, separately from FSL and this software.

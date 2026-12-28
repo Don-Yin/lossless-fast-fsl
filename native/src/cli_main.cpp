@@ -290,7 +290,7 @@ int cmd_vbm(int argc, char** argv) {
   const cpu_set_t* affinity_ptr = have_affinity ? &orig_affinity : nullptr;
 #endif
 
-  // Stage 1: FAST (in-process; optionally overlaps 7 non-pve_1 writes with FLIRT)
+  // Stage 1: FAST (overlap 7 auxiliary NIfTI writes with FLIRT when >=2 threads unless --sync-writes)
   lossless_fsl::FastOptions fopts;
   fopts.brain_path = brain_path;
   fopts.out_prefix = (fast_dir / "brain").string();
@@ -357,6 +357,9 @@ int cmd_vbm(int argc, char** argv) {
     // Stage 3: FNIRT
     {
       StageEnv e = make_env("200000");
+      if (nthreads >= 2 && !fopts.defer_non_pve1_writes) {
+        e.kv["OMP_WAIT_POLICY"] = "ACTIVE";
+      }
       e.kv["WARPFNS_OMP_AUTO"] = "1";
       e.kv["FNIRT_DIRECT_SELL"] = "1";
       e.kv["FNIRT_RESEARCH_WIDE_GEOMETRY"] = "1";

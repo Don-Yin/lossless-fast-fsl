@@ -1,3 +1,4 @@
+// Wave 7 intentionally retains the Wave 6 compressed, payload-exact RFC 1952 writer.
 // Wave 6 Bidirectional Multi-Member RFC 1952 Parallel libdeflate 1.24 LD_PRELOAD adapter
 // (`gzip_rw_v23.cpp`) for FSL znzlib:
 // 1. Multi-member RFC 1952 parallel OpenMP libdeflate compression inside `gzclose` for write
@@ -139,10 +140,33 @@ bool env_default_on(const char* name) {
   return !(v && v[0] == '0');
 }
 
-#define NEXT(f) reinterpret_cast<decltype(&f)>(dlsym(RTLD_NEXT, #f))
+#define NEXT_FN(f)                                                        \
+  ([]() {                                                                 \
+    static auto fn = reinterpret_cast<decltype(&f)>(dlsym(RTLD_NEXT, #f)); \
+    return fn;                                                            \
+  }())
 
-void publish_raw_mirror_atomic(const std::string& mpath, const unsigned char* data, size_t len) {
-  if (mpath.empty() || !data || len == 0) return;
+std::string source_identity_key(const char* src_path) {
+  if (!src_path || !*src_path) return {};
+  struct stat st{};
+  if (::stat(src_path, &st) != 0 || !S_ISREG(st.st_mode)) return {};
+#if defined(__APPLE__)
+  const auto mt = st.st_mtimespec;
+#else
+  const auto mt = st.st_mtim;
+#endif
+  return std::to_string(static_cast<uint64_t>(st.st_dev)) + ":" +
+         std::to_string(static_cast<uint64_t>(st.st_ino)) + ":" +
+         std::to_string(static_cast<uint64_t>(st.st_size)) + ":" +
+         std::to_string(static_cast<int64_t>(mt.tv_sec)) + ":" +
+         std::to_string(static_cast<int64_t>(mt.tv_nsec));
+}
+
+void publish_raw_mirror_atomic(const std::string& mpath, const char* src_path,
+                               const unsigned char* data, size_t len) {
+  if (mpath.empty() || !src_path || !data || len == 0) return;
+  const std::string src_key = source_identity_key(src_path);
+  if (src_key.empty()) return;
   static std::atomic<uint64_t> tmp_seq{0};
   const uint64_t seq = tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
   const std::string tmp =
@@ -150,20 +174,61 @@ void publish_raw_mirror_atomic(const std::string& mpath, const unsigned char* da
   FILE* mf = std::fopen(tmp.c_str(), "wb");
   if (!mf) return;
   const bool wr_ok = (std::fwrite(data, 1, len, mf) == len);
+  struct stat raw_st{};
+  const bool st_ok = wr_ok && (::fflush(mf) == 0) && (::fstat(::fileno(mf), &raw_st) == 0);
   const bool cl_ok = (std::fclose(mf) == 0);
-  if (wr_ok && cl_ok) {
-    if (std::rename(tmp.c_str(), mpath.c_str()) != 0) std::remove(tmp.c_str());
+  if (st_ok && cl_ok) {
+    const std::string meta_path = mpath + ".meta";
+    const std::string full_key = src_key + ":" +
+        std::to_string(static_cast<uint64_t>(raw_st.st_dev)) + ":" +
+        std::to_string(static_cast<uint64_t>(raw_st.st_ino)) + "\n";
+    std::remove(meta_path.c_str());
+    if (std::rename(tmp.c_str(), mpath.c_str()) != 0) {
+      std::remove(tmp.c_str());
+      return;
+    }
+    const std::string mtmp = tmp + ".meta";
+    FILE* kf = std::fopen(mtmp.c_str(), "wb");
+    if (kf) {
+      const bool kwr = (std::fwrite(full_key.data(), 1, full_key.size(), kf) == full_key.size());
+      const bool kcl = (std::fclose(kf) == 0);
+      if (kwr && kcl) {
+        if (std::rename(mtmp.c_str(), meta_path.c_str()) != 0) std::remove(mtmp.c_str());
+      } else {
+        std::remove(mtmp.c_str());
+      }
+    }
   } else {
     std::remove(tmp.c_str());
   }
 }
 
-bool load_raw_mirror(const std::string& mpath, Stream& s) {
-  if (mpath.empty()) return false;
-  const int fd = ::open(mpath.c_str(), O_RDONLY);
+bool load_raw_mirror(const std::string& mpath, const char* src_path, Stream& s) {
+  if (mpath.empty() || !src_path) return false;
+  const std::string src_key = source_identity_key(src_path);
+  if (src_key.empty()) return false;
+  // Open raw first and bind fstat(fd) dev:ino into the expected metadata key so
+  // concurrent replacement can never pair an old raw inode with new metadata or vice versa.
+  const int fd = ::open(mpath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return false;
   struct stat st{};
   if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    ::close(fd);
+    return false;
+  }
+  const std::string expected = src_key + ":" +
+      std::to_string(static_cast<uint64_t>(st.st_dev)) + ":" +
+      std::to_string(static_cast<uint64_t>(st.st_ino)) + "\n";
+  const std::string meta_path = mpath + ".meta";
+  FILE* kf = std::fopen(meta_path.c_str(), "rb");
+  if (!kf) {
+    ::close(fd);
+    return false;
+  }
+  char got[224]{};
+  const size_t nread = std::fread(got, 1, sizeof(got) - 1, kf);
+  std::fclose(kf);
+  if (nread != expected.size() || std::memcmp(got, expected.data(), nread) != 0) {
     ::close(fd);
     return false;
   }
@@ -322,8 +387,9 @@ bool audit_gzip_members(const std::vector<const unsigned char*>& chunks,
 
 }  // namespace
 
-extern "C" gzFile gzopen(const char* path, const char* mode) {
-  if (!path || !mode || !ends_with_niigz(path)) return NEXT(gzopen)(path, mode);
+namespace {
+gzFile try_open_interposed(const char* path, const char* mode) {
+  if (!path || !mode || !ends_with_niigz(path)) return nullptr;
   if (mode[0] == 'w' && env_on("CPU18_WRITE")) {
     auto s = std::make_unique<Stream>();
     s->is_write = true;
@@ -340,11 +406,11 @@ extern "C" gzFile gzopen(const char* path, const char* mode) {
     s->is_write = false;
     s->path = path;
     const std::string mpath = mirror_path_for(path);
-    bool ok = load_raw_mirror(mpath, *s);
+    bool ok = load_raw_mirror(mpath, path, *s);
     if (!ok) {
       ok = decompress_with_libdeflate(path, *s);
       if (ok && !mpath.empty()) {
-        publish_raw_mirror_atomic(mpath, s->buf, s->len);
+        publish_raw_mirror_atomic(mpath, path, s->buf, s->len);
       }
     }
     if (ok) {
@@ -354,52 +420,10 @@ extern "C" gzFile gzopen(const char* path, const char* mode) {
       return g;
     }
   }
-  return NEXT(gzopen)(path, mode);
+  return nullptr;
 }
 
-extern "C" gzFile gzopen64(const char* path, const char* mode) { return gzopen(path, mode); }
-
-extern "C" int gzbuffer(gzFile g, unsigned size) {
-  return lookup(g) ? 0 : NEXT(gzbuffer)(g, size);
-}
-
-extern "C" int gzread(gzFile g, void* buf, unsigned len) {
-  auto* s = lookup(g);
-  if (!s) return NEXT(gzread)(g, buf, len);
-  if (s->is_write || len > static_cast<unsigned>(INT_MAX)) return -1;
-  const size_t avail = (s->pos < s->len) ? (s->len - s->pos) : 0;
-  const size_t take = (len < avail) ? len : avail;
-  if (take > 0) {
-    std::memcpy(buf, s->buf + s->pos, take);
-    s->pos += take;
-  }
-  return static_cast<int>(take);
-}
-
-extern "C" int gzwrite(gzFile g, const void* data, unsigned len) {
-  auto* s = lookup(g);
-  if (!s) return NEXT(gzwrite)(g, data, len);
-  if (!s->is_write || len > static_cast<unsigned>(INT_MAX)) return 0;
-  if (!s->grow(s->pos + len)) return 0;
-  std::memcpy(s->buf + s->pos, data, len);
-  s->pos += len;
-  if (s->pos > s->len) s->len = s->pos;
-  return static_cast<int>(len);
-}
-
-extern "C" z_off_t gztell(gzFile g) {
-  auto* s = lookup(g);
-  return s ? static_cast<z_off_t>(s->pos) : NEXT(gztell)(g);
-}
-
-extern "C" z_off64_t gztell64(gzFile g) {
-  auto* s = lookup(g);
-  return s ? static_cast<z_off64_t>(s->pos) : NEXT(gztell64)(g);
-}
-
-extern "C" z_off_t gzseek(gzFile g, z_off_t offset, int whence) {
-  auto* s = lookup(g);
-  if (!s) return NEXT(gzseek)(g, offset, whence);
+int64_t seek_interposed(Stream* s, int64_t offset, int whence) {
   int64_t target = 0;
   if (whence == SEEK_SET) target = offset;
   else if (whence == SEEK_CUR) target = static_cast<int64_t>(s->pos) + offset;
@@ -415,29 +439,88 @@ extern "C" z_off_t gzseek(gzFile g, z_off_t offset, int whence) {
   } else {
     s->pos = (static_cast<size_t>(target) <= s->len) ? static_cast<size_t>(target) : s->len;
   }
-  return static_cast<z_off_t>(s->pos);
+  return static_cast<int64_t>(s->pos);
+}
+
+int close_interposed(std::unique_ptr<Stream> s);
+}  // namespace
+
+extern "C" gzFile gzopen(const char* path, const char* mode) {
+  if (gzFile g = try_open_interposed(path, mode)) return g;
+  return NEXT_FN(gzopen)(path, mode);
+}
+
+extern "C" gzFile gzopen64(const char* path, const char* mode) {
+  if (gzFile g = try_open_interposed(path, mode)) return g;
+  return NEXT_FN(gzopen64)(path, mode);
+}
+
+extern "C" int gzbuffer(gzFile g, unsigned size) {
+  return lookup(g) ? 0 : NEXT_FN(gzbuffer)(g, size);
+}
+
+extern "C" int gzread(gzFile g, void* buf, unsigned len) {
+  auto* s = lookup(g);
+  if (!s) return NEXT_FN(gzread)(g, buf, len);
+  if (s->is_write || len > static_cast<unsigned>(INT_MAX)) return -1;
+  const size_t avail = (s->pos < s->len) ? (s->len - s->pos) : 0;
+  const size_t take = (len < avail) ? len : avail;
+  if (take > 0) {
+    std::memcpy(buf, s->buf + s->pos, take);
+    s->pos += take;
+  }
+  return static_cast<int>(take);
+}
+
+extern "C" int gzwrite(gzFile g, const void* data, unsigned len) {
+  auto* s = lookup(g);
+  if (!s) return NEXT_FN(gzwrite)(g, data, len);
+  if (!s->is_write || len > static_cast<unsigned>(INT_MAX)) return 0;
+  if (!s->grow(s->pos + len)) return 0;
+  std::memcpy(s->buf + s->pos, data, len);
+  s->pos += len;
+  if (s->pos > s->len) s->len = s->pos;
+  return static_cast<int>(len);
+}
+
+extern "C" z_off_t gztell(gzFile g) {
+  auto* s = lookup(g);
+  return s ? static_cast<z_off_t>(s->pos) : NEXT_FN(gztell)(g);
+}
+
+extern "C" z_off64_t gztell64(gzFile g) {
+  auto* s = lookup(g);
+  return s ? static_cast<z_off64_t>(s->pos) : NEXT_FN(gztell64)(g);
+}
+
+extern "C" z_off_t gzseek(gzFile g, z_off_t offset, int whence) {
+  auto* s = lookup(g);
+  return s ? static_cast<z_off_t>(seek_interposed(s, static_cast<int64_t>(offset), whence))
+           : NEXT_FN(gzseek)(g, offset, whence);
 }
 
 extern "C" z_off64_t gzseek64(gzFile g, z_off64_t offset, int whence) {
-  return static_cast<z_off64_t>(gzseek(g, static_cast<z_off_t>(offset), whence));
+  auto* s = lookup(g);
+  return s ? static_cast<z_off64_t>(seek_interposed(s, static_cast<int64_t>(offset), whence))
+           : NEXT_FN(gzseek64)(g, offset, whence);
 }
 
 extern "C" int gzeof(gzFile g) {
   auto* s = lookup(g);
-  if (!s) return NEXT(gzeof)(g);
+  if (!s) return NEXT_FN(gzeof)(g);
   return (!s->is_write && s->pos >= s->len) ? 1 : 0;
 }
 
 extern "C" int gzgetc(gzFile g) {
   auto* s = lookup(g);
-  if (!s) return NEXT(gzgetc)(g);
+  if (!s) return NEXT_FN(gzgetc)(g);
   if (s->is_write || s->pos >= s->len) return -1;
   return static_cast<int>(s->buf[s->pos++]);
 }
 
 extern "C" char* gzgets(gzFile g, char* buf, int len) {
   auto* s = lookup(g);
-  if (!s) return NEXT(gzgets)(g, buf, len);
+  if (!s) return NEXT_FN(gzgets)(g, buf, len);
   if (s->is_write || !buf || len <= 0 || s->pos >= s->len) return nullptr;
   int i = 0;
   while (i + 1 < len && s->pos < s->len) {
@@ -450,12 +533,11 @@ extern "C" char* gzgets(gzFile g, char* buf, int len) {
 }
 
 extern "C" int gzflush(gzFile g, int flush) {
-  return lookup(g) ? Z_OK : NEXT(gzflush)(g, flush);
+  return lookup(g) ? Z_OK : NEXT_FN(gzflush)(g, flush);
 }
 
-extern "C" int gzclose(gzFile g) {
-  auto s = detach(g);
-  if (!s) return NEXT(gzclose)(g);
+namespace {
+int close_interposed(std::unique_ptr<Stream> s) {
   if (!s->is_write) return Z_OK;
 
   // Parallel RFC 1952 multi-member libdeflate compression for buffers >= 512 KB when not nested!
@@ -514,7 +596,7 @@ extern "C" int gzclose(gzFile g) {
 
     if (ok) {
       const std::string mpath = mirror_path_for(s->path.c_str());
-      if (!mpath.empty()) publish_raw_mirror_atomic(mpath, s->buf, s->len);
+      if (!mpath.empty()) publish_raw_mirror_atomic(mpath, s->path.c_str(), s->buf, s->len);
     }
     if (ok && env_on("CPU18_AUDIT")) {
       std::vector<const unsigned char*> ptrs(static_cast<size_t>(nchunks));
@@ -541,7 +623,7 @@ extern "C" int gzclose(gzFile g) {
   if (ok) {
     const std::string mpath = mirror_path_for(s->path.c_str());
     if (!mpath.empty()) {
-      publish_raw_mirror_atomic(mpath, s->buf, s->len);
+      publish_raw_mirror_atomic(mpath, s->path.c_str(), s->buf, s->len);
     }
   }
   if (ok && env_on("CPU18_AUDIT")) {
@@ -551,6 +633,19 @@ extern "C" int gzclose(gzFile g) {
   }
   return ok ? Z_OK : Z_ERRNO;
 }
+}  // namespace
 
-extern "C" int gzclose_r(gzFile g) { return gzclose(g); }
-extern "C" int gzclose_w(gzFile g) { return gzclose(g); }
+extern "C" int gzclose(gzFile g) {
+  auto s = detach(g);
+  return s ? close_interposed(std::move(s)) : NEXT_FN(gzclose)(g);
+}
+
+extern "C" int gzclose_r(gzFile g) {
+  auto s = detach(g);
+  return s ? close_interposed(std::move(s)) : NEXT_FN(gzclose_r)(g);
+}
+
+extern "C" int gzclose_w(gzFile g) {
+  auto s = detach(g);
+  return s ? close_interposed(std::move(s)) : NEXT_FN(gzclose_w)(g);
+}

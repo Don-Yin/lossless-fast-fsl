@@ -1,6 +1,6 @@
 --- a/fnirt.cpp
 +++ b/fnirt.cpp
-@@ -74,7 +74,13 @@
+@@ -74,7 +74,16 @@
  #include <string>
  #include <vector>
  #include <algorithm>
@@ -11,18 +11,180 @@
 +#ifdef _OPENMP
 +#include <omp.h>
 +#endif
++#include <cmath>
++#include <cstdint>
++#include <type_traits>
  #include "armawrap/newmat.h"
  #ifndef EXPOSE_TREACHEROUS
  #define EXPOSE_TREACHEROUS           // To allow us to use .set_sform etc
-@@ -90,6 +96,7 @@
+@@ -90,6 +99,166 @@
  #include "fnirt_costfunctions.h"
  #include "intensity_mappers.h"
  #include "fnirtfns.h"
 +#include "fnirt_prof.h"
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <sched.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
++namespace {
++// Same header parser and normalization as read_volumeROI. Whole-volume
++// reads need no per-voxel ROI scan. For gzip, fileIO uses the existing
++// libdeflate preload when active (otherwise zlib), without a persistent cache.
++template<class T>
++bool read_full_native_v24(NEWIMAGE::volume<T>& dst, NiftiIO::fileIO& reader,
++                          const unsigned char* raw = nullptr, size_t bytes = 0) {
++  static_assert(std::is_same_v<T,float> || std::is_same_v<T,char>);
++  constexpr auto dtype = std::is_same_v<T,float> ? NiftiIO::DT_FLOAT : NiftiIO::DT_UNSIGNED_CHAR;
++  auto h = reader.readHeader();
++  if (!h.singleFile() || h.niftiVersion() != 1 || h.wasWrongEndian ||
++      h.datatype != dtype || h.bitsPerVoxel != int(8*sizeof(T)) || h.vox_offset != 352 ||
++      (h.dim[0] != 3 && !(h.dim[0] == 4 && h.dim[4] == 1)) ||
++      h.dim[1] <= 0 || h.dim[2] <= 0 || h.dim[3] <= 0 ||
++      !std::isfinite(h.sclSlope) || !std::isfinite(h.sclInter) ||
++      (h.sclSlope != 0.0 && !(h.sclSlope == 1.0 && h.sclInter == 0.0))) return false;
++  const size_t nx = h.dim[1], ny = h.dim[2], nz = h.dim[3];
++  const size_t n = nx*ny*nz;  // dims are int16 in validated NIfTI-1
++  std::fill(h.dim.begin()+h.dim[0]+1, h.dim.end(), 1);
++  for (int j = 1; j <= h.dim[0]; ++j) h.pixdim[j] = h.pixdim[j] == 0 ? 1 : std::fabs(h.pixdim[j]);
++  if (raw && 352+n*sizeof(T) != bytes) return false;
++  std::unique_ptr<T[]> buf(new T[n]);
++  if (raw) {
++    std::memcpy(buf.get(),raw+352,n*sizeof(T));
++  } else {
++    // A normal offset-352 header has no extension records. Inspect the same
++    // extension flag as stock, and leave noncanonical files to the ROI reader.
++    unsigned char ext[4];
++    reader.seek(348, SEEK_SET);
++    reader.readRawBytes(ext,sizeof ext);
++    if (ext[0]) return false;
++    reader.readData(h,buf.get());
++  }
++  dst.reinitialize(nx,ny,nz,1,buf.get(),true);
++  buf.release();
++  dst.extensions.clear();
++  NEWIMAGE::set_volume_properties(h,dst);
++  if (!dst.RadiologicalFile) dst.makeradiological();
++  return true;
++}
++
++#if defined(__linux__)
++bool raw_mirror_matches_v24(const std::string& path, const std::string& source,
++                            const struct stat& raw) {
++  struct stat src{};
++  if (::stat(source.c_str(),&src) != 0 || !S_ISREG(src.st_mode)) return false;
++  const auto key = std::to_string(src.st_dev)+":"+std::to_string(src.st_ino)+":"+
++                   std::to_string(src.st_size)+":"+std::to_string(src.st_mtim.tv_sec)+":"+
++                   std::to_string(src.st_mtim.tv_nsec)+":"+std::to_string(raw.st_dev)+":"+
++                   std::to_string(raw.st_ino);
++  const int fd = ::open((path+".meta").c_str(),O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
++  if (fd < 0) return false;
++  struct stat meta{};
++  char line[224];
++  // Sidecar binds both source identity and the opened raw descriptor's dev:ino.
++  const bool ready = ::fstat(fd,&meta) == 0 && S_ISREG(meta.st_mode) &&
++      (meta.st_size == static_cast<off_t>(key.size()) ||
++       meta.st_size == static_cast<off_t>(key.size()+1));
++  const ssize_t got = ready ? ::read(fd,line,sizeof line) : -1;
++  ::close(fd);
++  if (!ready || got != meta.st_size || std::memcmp(line,key.data(),key.size()) != 0 ||
++      (size_t(got) != key.size() && line[key.size()] != '\n')) return false;
++  // Do not pair a superseded open raw inode with a newly published sidecar.
++  struct stat current{};
++  return ::lstat(path.c_str(),&current) == 0 && S_ISREG(current.st_mode) &&
++      current.st_dev == raw.st_dev && current.st_ino == raw.st_ino;
++}
++
++template<class T>
++bool read_mapped_native_v24(NEWIMAGE::volume<T>& dst, const std::string& source,
++                            const std::string& path) {
++    struct Mapping {
++      int fd;
++      void* data = MAP_FAILED;
++      size_t size = 0;
++      ~Mapping() { if (data != MAP_FAILED) ::munmap(data,size); if (fd >= 0) ::close(fd); }
++    } m{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (path != source ? O_NOFOLLOW : 0))};
++    struct stat st{};
++    if (m.fd < 0 || ::fstat(m.fd,&st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 352)
++      return false;
++    if (path != source && !raw_mirror_matches_v24(path,source,st)) return false;
++    m.size = static_cast<size_t>(st.st_size);
++    m.data = ::mmap(nullptr,m.size,PROT_READ,MAP_PRIVATE,m.fd,0);
++    if (m.data == MAP_FAILED) return false;
++    const auto* bytes = static_cast<const unsigned char*>(m.data);
++    int32_t hsize;
++    std::memcpy(&hsize,bytes,sizeof hsize);
++    if (hsize != 348 || std::memcmp(bytes + 344,"n+1\0\0\0\0",8) != 0) return false;
++    // Parse exactly this inode using standard NiftiIO, but skip gzopen entirely.
++    NiftiIO::fileIO reader("/proc/self/fd/" + std::to_string(m.fd), true, false);
++    return read_full_native_v24(dst,reader,bytes,m.size);
++}
++#endif
++
++template<class T>
++void read_input_v24(NEWIMAGE::volume<T>& dst, const std::string& name) {
++  const char* on = std::getenv("FNIRT_MMAP_READ_V24");
++  if (!(on && std::strcmp(on, "0") == 0)) {
++    try {
++      const std::string source = NEWIMAGE::return_validimagefilename(name);
++      const auto slash = source.find_last_of('/');
++      const auto base = source.substr(slash == std::string::npos ? 0 : slash+1);
++      const bool gz = base.size() >= 7 && base.compare(base.size()-7,7,".nii.gz") == 0;
++      const bool nii = base.size() >= 4 && base.compare(base.size()-4,4,".nii") == 0;
++      if (gz || nii) {
++#if defined(__linux__)
++        const char* dir = std::getenv("CPU18_RAW_DIR");
++        const char* raw_read = std::getenv("CPU18_READ");
++        if (nii && read_mapped_native_v24(dst,source,source)) return;
++        if constexpr (std::is_same_v<T,float>) {
++          if (dir && *dir && raw_read && *raw_read && *raw_read != '0' &&
++              (base == "brain_pve_1.nii.gz" || base == "template_GM.nii.gz") &&
++              read_mapped_native_v24(dst,source,std::string(dir)+"/"+base+".raw")) return;
++        }
++#endif
++        NiftiIO::fileIO reader(source,true,gz);
++        if (read_full_native_v24(dst,reader)) return;
++      }
++    } catch (...) { /* original reader owns error reporting */ }
++  }
++  NEWIMAGE::read_volume(dst,name);
++}
++
++void set_save_helper_affinity_v24() {
++#if defined(__linux__) && defined(_OPENMP) && _OPENMP >= 201307
++  const char* on = std::getenv("FNIRT_SAVE_AFFINITY_V24");
++  if ((on && std::strcmp(on,"0") == 0) || omp_get_max_threads() <= 1) return;
++  const int places = omp_get_num_places();
++  if (places <= 1) return;
++  // std::thread inherits the (usually one-CPU) master's Linux affinity.
++  // Move it off the master to the last OpenMP place; never change caller affinity.
++  const int place = places-1;
++  const int count = omp_get_place_num_procs(place);
++  if (count <= 0) return;
++  std::vector<int> ids(count);
++  omp_get_place_proc_ids(place,ids.data());
++  cpu_set_t mask;
++  CPU_ZERO(&mask);
++  for (int id : ids) if (id >= 0 && id < CPU_SETSIZE) CPU_SET(id,&mask);
++  (void)::sched_setaffinity(0,sizeof mask,&mask);
++#endif
++}
++}  // namespace
++
++namespace FNIRT {
++void read_mask_input_v24(NEWIMAGE::volume<char>& dst, const std::string& name) {
++  read_input_v24(dst,name);
++}
++}  // namespace FNIRT
++
  
  using namespace std;
  using namespace NEWMAT;
-@@ -114,12 +121,41 @@
+@@ -114,12 +283,44 @@
      exit(EXIT_FAILURE);
    }
  
@@ -44,16 +206,19 @@
 +    if (par_io_v23) {
 +      if (want_pre_refmask) pre_refmask = std::make_shared<volume<char> >();
 +      std::exception_ptr ex_ref, ex_obj;
-+      #pragma omp parallel sections
++      #ifdef _OPENMP
++      const int io_threads = std::min(omp_get_max_threads(), want_pre_refmask ? 3 : 2);
++      #pragma omp parallel sections num_threads(io_threads)
++      #endif
 +      {
 +        #pragma omp section
-+        { try { read_volume(*ref, clp->Ref()); } catch (...) { ex_ref = std::current_exception(); } }
++        { try { read_input_v24(*ref, clp->Ref()); } catch (...) { ex_ref = std::current_exception(); } }
 +        #pragma omp section
-+        { try { read_volume(*obj, clp->Obj()); } catch (...) { ex_obj = std::current_exception(); } }
++        { try { read_input_v24(*obj, clp->Obj()); } catch (...) { ex_obj = std::current_exception(); } }
 +        #pragma omp section
 +        {
 +          if (want_pre_refmask) {
-+            try { read_volume(*pre_refmask, clp->RefMask()); pre_refmask_ok = true; }
++            try { read_input_v24(*pre_refmask, clp->RefMask()); pre_refmask_ok = true; }
 +            catch (...) { pre_refmask_ok = false; }
 +          }
 +        }
@@ -61,13 +226,13 @@
 +      if (ex_ref) std::rethrow_exception(ex_ref);
 +      if (ex_obj) std::rethrow_exception(ex_obj);
 +    } else {
-+      read_volume(*ref,clp->Ref());
-+      read_volume(*obj,clp->Obj());
++      read_input_v24(*ref,clp->Ref());
++      read_input_v24(*obj,clp->Obj());
 +    }
    }
    catch (const std::exception& error) {
      cerr << "Error occurred when reading --ref or --obj file" << endl;
-@@ -145,16 +181,47 @@
+@@ -145,16 +346,47 @@
    std::shared_ptr<NonlinParam>        nlpar;
    double                                objmean = 0.0;
    try {
@@ -120,7 +285,7 @@
  
      // Create objmask as a combination of explicit and implicit masks.
      std::shared_ptr<volume<char> > objmask;
-@@ -167,8 +234,12 @@
+@@ -167,8 +399,12 @@
      // Set up model for intensity mapping
      std::shared_ptr<IntensityMapper>   mymapper = init_intensity_mapper(*clp);
  
@@ -135,7 +300,7 @@
      cf->SetVerbose(clp->Verbose());
      cf->SetRegularisationModel(clp->RegularisationModel());
      cf->SetLambda(clp->Lambda(1));
-@@ -181,13 +252,17 @@
+@@ -181,13 +417,17 @@
      if (clp->Debug()) cf->SetDebug(clp->Debug());
  
      // Smooth and sub-sample
@@ -158,7 +323,7 @@
  
      // Check if we should include point-lists in the warping
      if (clp->RefPointList().length()) {
-@@ -214,8 +289,10 @@
+@@ -214,8 +454,10 @@
    // And now find parameters for the first level of subsampling
    try {
      // MISCMATHS::NonlinOut status = nonlin(*nlpar,*cf);
@@ -171,7 +336,7 @@
        std::pair<double,double> range = cf->JacobianRange();
        cout << "Warning, Jacobian not within prescribed range. Prescription is " << clp->JacLowerBound() << " -- " << clp->JacUpperBound();
        cout << " and obtained range is " << range.first << " -- " << range.second << endl;
-@@ -248,8 +325,9 @@
+@@ -248,8 +490,9 @@
        }
  
        // New smoothness
@@ -183,7 +348,7 @@
  
        // New subsampling
        if (clp->Verbose()) cout << "Setting subsampling" << endl;
-@@ -267,8 +345,10 @@
+@@ -267,8 +510,10 @@
        nlpar->SetMaxIter(clp->MaxIter(ssl));
  
        // MISCMATHS::NonlinOut status = nonlin(*nlpar,*cf);
@@ -196,7 +361,7 @@
          std::pair<double,double> range = cf->JacobianRange();
          cout << "Warning, Jacobian not within prescribed range. Prescription is " << clp->JacLowerBound() << " -- " << clp->JacUpperBound();
          cout << " and obtained range is " << range.first << " -- " << range.second << endl;
-@@ -287,9 +367,26 @@
+@@ -287,9 +532,26 @@
  
    // Save everything we have been asked to save
    try {
@@ -209,7 +374,7 @@
 +      // D2: Overlap SaveDefCoefs (single-threaded deflate) || SaveJacobian (8-core Jac + deflate)!
 +      std::exception_ptr ex_coef, ex_jac;
 +      std::thread t_coef([&]() {
-+        try { cf->SaveDefCoefs(clp->CoefFname()); }
++        try { set_save_helper_affinity_v24(); cf->SaveDefCoefs(clp->CoefFname()); }
 +        catch (...) { ex_coef = std::current_exception(); }
 +      });
 +      try { cf->SaveJacobian(clp->JacFname()); }
@@ -226,7 +391,7 @@
      if (clp->RefOutFname().length()) cf->SaveScaledRef(clp->RefOutFname());  // Intensity modulated ref scan
      // Intensity-mapping
      if (clp->IntensityMappingFname().length()) cf->SaveIntensityMapping(clp->IntensityMappingFname());
-@@ -306,5 +403,6 @@
+@@ -306,5 +568,6 @@
      exit(EXIT_FAILURE);
    }
  
@@ -1018,7 +1183,7 @@
    if (Debug()) {
      SetIter(Iter()+1);
      if (Debug() > 1) {
-@@ -1045,11 +1337,143 @@
+@@ -1045,11 +1337,176 @@
    const NEWIMAGE::volume<float>& ref = Ref();
    const NEWIMAGE::volume4D<float>& partial = Deriv();    // Calls RobjDeriv or RefDeriv
    const NEWIMAGE::volume<char>& mask = Mask();
@@ -1048,10 +1213,40 @@
 +    const char* jtj_v22_env = std::getenv("FNIRT_JTJ_V22");
 +    const bool want_jtj_v22 = (!want_jtj_v23) && (jtj_v22_env && std::strcmp(jtj_v22_env, "1") == 0);
 +
++    const bool use_v24 = use_octant && sp0_reg->CoefSz_x() >= 8u &&
++        direct_hessian::octant_v24_enabled();
 +    auto _tc0 = std::chrono::steady_clock::now();
 +    auto imapH = IMap()->Hessian(ref, &mask, HessianPrecision());
 +    imapH->MulMeByScalar(2.0 / double(n));
 +    std::shared_ptr<MISCMATHS::BFMatrix> cross_arr[3];
++    auto try_v24 = [&](const NEWIMAGE::volume<float>* jte_ref)
++        -> std::shared_ptr<MISCMATHS::BFMatrix> {
++      double jtj_sec = 0.0;
++      const auto t0 = std::chrono::steady_clock::now();
++      auto sym = direct_hessian::build_octant_soa_v24_direct(
++          DefField(0), partial, mask, HessianPrecision(),
++          direct_hessian::shared_toeplitz_lut(), 2.0 / double(n), Lambda() / double(n),
++          std::array<const MISCMATHS::BFMatrix*, 3>{cross_arr[0].get(), cross_arr[1].get(), cross_arr[2].get()},
++          *imapH, &jtj_sec, jte_ref, nullptr);
++      if (sym) {
++        const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++        auto& prof = fnirt_prof::store();
++        prof["hess_jtj"].s += jtj_sec;
++        prof["hess_jtj"].calls += 1;
++        prof["hess_symblock_pack"].s += std::max(0.0, total - jtj_sec);
++        prof["hess_symblock_pack"].calls += 1;
++        prof["octant_soa_hits"].calls += 1;
++        prof["octant_soa_v24_hits"].calls += 1;
++        prof["hess_cross_fused"].s += std::chrono::duration<double>(t0 - _tc0).count();
++        prof["hess_cross_fused"].calls += 1;
++      }
++      return sym;
++    };
++    const bool fuse_v24 = use_v24 && direct_hessian::jtj_fuse_jte_v24_enabled() &&
++        imapH->Ncols() == 1 && !IMap()->Fixed();
++    if (fuse_v24) {
++      if (auto sym = try_v24(&ref)) return sym;
++    }
 +    if (imapH->Ncols() == 1 && !IMap()->Fixed()) {
 +      NEWMAT::ColumnVector cjte[3];
 +      if (direct_hessian::fused_jte_3axis_stream_v23(DefField(0), partial, ref, nullptr, mask, cjte, nullptr)) {
@@ -1069,6 +1264,9 @@
 +        cross_arr[a] = IMap()->CrossHessian(DefField(a), pvol[a], ref, &mask, HessianPrecision());
 +        cross_arr[a]->MulMeByScalar(2.0 / double(n));
 +      }
++    }
++    if (use_v24 && !fuse_v24) {
++      if (auto sym = try_v24(nullptr)) return sym;
 +    }
 +    auto _tc1 = std::chrono::steady_clock::now();
 +    fnirt_prof::store()["hess_cross_fused"].s += std::chrono::duration<double>(_tc1 - _tc0).count();

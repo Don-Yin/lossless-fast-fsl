@@ -1175,3 +1175,5 @@ struct CachedReg {
 #include "asvol_sparse4_v22.hpp"
 #include "octant_soa_v23.hpp"
 #include "jtj_s16_v23.hpp"
+#include "octant_soa_v24.hpp"
+#include "jtj_xcell_v24.hpp"

@@ -1134,7 +1134,7 @@
    void integrate_gradient_field(volume4D<float>& newwarp,
                                  const volume4D<float>& grad,
                                  float warpmeanx, float warpmeany, float warpmeanz)
-@@ -809,62 +758,172 @@
+@@ -809,62 +758,192 @@
        for (int n=8; n>2; n--) { newwarp.deletevolume(n); }
        newwarp = 0.0f;
      }
@@ -1273,8 +1273,27 @@
 +        for (int n = 0; n < 3; ++n) {
 +          std::chrono::steady_clock::time_point t0, t1, t2;
 +          if (is_m) t0 = std::chrono::steady_clock::now();
-+          ordered_fft::forward_in_par(gp + (n * 3 + 0) * volsz, kre0, kim0, Nx, Ny, Nz, fx, fy, fx2, fy2);
-+          ordered_fft::forward_in_par(gp + (n * 3 + 1) * volsz, kre1, kim1, Nx, Ny, Nz, fx, fy, fx2, fy2);
++          ordered_fft::forward_in_par(gp + (n * 3 + 0) * volsz, kre0, kim0, Nx, Ny, Nz, fx, fy, fx2, fy2, !ordered_fft::fft_barriers_v24_enabled());
++          ordered_fft::forward_in_par(gp + (n * 3 + 1) * volsz, kre1, kim1, Nx, Ny, Nz, fx, fy, fx2, fy2, !ordered_fft::fft_barriers_v24_enabled());
++#if defined(__AVX512F__) && FFT_LANES == 8
++          static const bool store_proj = [] {
++            const char* e = std::getenv("WARPFNS_PROJECT_STORE_V24");
++            return !(e && std::strcmp(e, "0") == 0);
++          }();
++          if (store_proj && Nx == 98 && Ny == 112 && Nz == 98 &&
++              !ordered_fft::wfta7_v23_enabled()) {
++            const float* p2 = gp + (n*3+2)*volsz;
++            ordered_fft::axis_transform_in_parallel<0,false>(p2,nullptr,kre2,kim2,Nx,Ny,Nz,fx,fy,fx2,fy2);
++            ordered_fft::axis_transform_in_parallel<1,false>(kre2,kim2,kre2,kim2,Nx,Ny,Nz,fx,fy,fx2,fy2);
++            ordered_fft::project_axis2_v24(kre0,kim0,kre1,kim1,kre2,kim2,Nx,Ny,Nz,
++                cosx_t.data(),sinx_t.data(),cosy_t.data(),siny_t.data(),cosz_t.data(),sinz_t.data(),fx,fy,fx2,fy2);
++            if (is_m) {
++              t2 = std::chrono::steady_clock::now();
++              dt_fft += std::chrono::duration<double>(t2 - t0).count();
++            }
++          } else
++#endif
++          {
 +          ordered_fft::forward_in_par(gp + (n * 3 + 2) * volsz, kre2, kim2, Nx, Ny, Nz, fx, fy, fx2, fy2);
 +          if (is_m) {
 +            t1 = std::chrono::steady_clock::now();
@@ -1290,17 +1309,18 @@
 +            t2 = std::chrono::steady_clock::now();
 +            dt_four += std::chrono::duration<double>(t2 - t1).count();
 +          }
++          }
 +          ordered_fft::inverse_in_par(kre0, kim0, rt_p, it_p, w0 + n * volsz, Nx, Ny, Nz, fx, fy, fx2, fy2);
 +          if (is_m) {
 +            dt_ifft += std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
 +          }
-         }
++        }
 +        #pragma omp for schedule(static)
 +        for (int64_t idx = 0; idx < volsz; ++idx) {
 +          w0[idx] = static_cast<float>(w0[idx] * dx) + mx;
 +          w1[idx] = static_cast<float>(w1[idx] * dy) + my;
 +          w2[idx] = static_cast<float>(w2[idx] * dz) + mz;
-+        }
+         }
        }
 -      // take IFFT to get the integrated gradient field
 -      volume<float> dummy1, dummy2;
@@ -1358,7 +1378,7 @@
    }
  
  
-@@ -979,20 +1038,155 @@
+@@ -979,20 +1058,155 @@
  
    }
  

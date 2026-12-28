@@ -1,5 +1,6 @@
+// Wave 7: pre-widened finite f64 tap inputs for long separable convolutions.
 // Wave 6 bit-exact 0-bit AVX-512 + OpenMP Separable 3D Convolution
-// (-fno-fast-math -ffp-contract=off, ZERO FMAs).
+// (Proof 0033 + 0032 + 0011 + 0005, -fno-fast-math -ffp-contract=off, ZERO FMAs).
 //
 // Intercepts weak symbols NEWIMAGE::convolve_separable<float> and NEWIMAGE::convolve<float, double>
 // in FLIRT, FNIRT, Post, and libfsl-newimage.so with 0-bit parity (including signed zero and all
@@ -7,12 +8,12 @@
 // preallocated callers (FLIRT & FNIRT!).
 //
 // Wave 6 upgrades over newimage_conv_v22.cpp:
-// 1. Exports `newimage_conv_v23::convolve_separable_into(...)` (@conv_into_prealloc_eq_alloc).
+// 1. Exports `newimage_conv_v23::convolve_separable_into(...)`.
 // 2. Replaces `ConvScratch::buf_a/buf_b` `std::vector<float>` with 64B-aligned exception-safe
 //    `UninitFloatBuf` (+ optional MADV_HUGEPAGE on Linux) for parallel first-touch (kills 57.8 MB
 //    serial `memset`/zero-fill on cold allocations!).
 // 3. Preserves ALL Astra 6.3 defensive guards: contiguous `[m_first..m_last]` active tap span
-// (@contiguous_active_tap_span_signed_zero_exact), `(_mm_getcsr() & 0xe040u) == 0u`,
+//, `(_mm_getcsr() & 0xe040u) == 0u`,
 //    `std::fegetround() == FE_TONEAREST`, and NaN/Inf/signed-zero kernel rejections.
 //
 // Env toggles (default ON):
@@ -31,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <type_traits>
 #include <vector>
 #if defined(__AVX512F__) || defined(__SSE__) || defined(__x86_64__)
 #include <immintrin.h>
@@ -178,7 +180,22 @@ struct ConvScratch {
   std::vector<float> fallback_b;
   std::vector<int32_t> xlo_a, xhi_a;
   std::vector<int32_t> xlo_b, xhi_b;
+  std::unique_ptr<double[]> wide_buf;
+  std::vector<uint8_t> wide_valid;
+  size_t wide_cap = 0;
   bool in_use = false;
+
+  bool ensure_wide(size_t nv, size_t nrows) {
+    if (nv > std::numeric_limits<size_t>::max() / sizeof(double)) return false;
+    if (nv > wide_cap) {
+      std::unique_ptr<double[]> next(new (std::nothrow) double[nv]);
+      if (!next) return false;
+      wide_buf = std::move(next);
+      wide_cap = nv;
+    }
+    wide_valid.resize(nrows);
+    return true;
+  }
 
   void ensure(size_t nv, size_t nrows, bool use_uninit) {
     if (nv > (std::numeric_limits<size_t>::max() / sizeof(float)) - 64u) {
@@ -233,6 +250,88 @@ struct ScratchLease {
   ScratchLease(const ScratchLease&) = delete;
   ScratchLease& operator=(const ScratchLease&) = delete;
 };
+
+inline bool conv_prewiden_v24_enabled() {
+#if defined(__AVX512F__)
+  const char* e = std::getenv("CONV_PREWIDEN_V24");
+  return !e || std::strcmp(e, "0") != 0;
+#else
+  return false;
+#endif
+}
+
+#if defined(__AVX512F__)
+// Finite binary32 -> binary64 widening is exact; the tap sequence, binary64
+// multiply/add separation, and float narrowing after EVERY tap are unchanged.
+inline bool widen_line_v24(const float* in, double* out, int n) {
+  const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+  const __m256i inf = _mm256_set1_epi32(0x7F800000);
+  int x = 0;
+  for (; x + 8 <= n; x += 8) {
+    const __m256 v = _mm256_loadu_ps(in + x);
+    const __m256i ab = _mm256_and_si256(_mm256_castps_si256(v), abs_mask);
+    if (_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(inf, ab))) != 0xFF) return false;
+    _mm512_storeu_pd(out + x, _mm512_cvtps_pd(v));
+  }
+  for (; x < n; ++x) {
+    if (!std::isfinite(in[x])) return false;
+    out[x] = double(in[x]);
+  }
+  return true;
+}
+
+template <class Tap>
+inline void conv_prewidened_v24(Tap line, const double* k, int ntaps, float* dst,
+                                int x, int end, bool trailing_zero) {
+  auto block = [&](auto chains_, int at) {
+    constexpr int chains = decltype(chains_)::value;
+    __m256 a[chains];
+    for (int c = 0; c < chains; ++c) a[c] = _mm256_setzero_ps();
+    for (int t = 0; t < ntaps; ++t) {
+      const __m512d w = _mm512_set1_pd(k[t]);
+      const double* p = line(t) + at;
+      for (int c = 0; c < chains; ++c) {
+        const __m512d v = _mm512_loadu_pd(p + 8 * c);
+        a[c] = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_cvtps_pd(a[c]), _mm512_mul_pd(v, w)));
+      }
+    }
+    for (int c = 0; c < chains; ++c) {
+      if (trailing_zero)
+        a[c] = _mm512_cvtpd_ps(_mm512_add_pd(_mm512_cvtps_pd(a[c]), _mm512_setzero_pd()));
+      _mm256_storeu_ps(dst + at + 8 * c, a[c]);
+    }
+  };
+  for (; x + 32 <= end; x += 32) block(std::integral_constant<int, 4>{}, x);
+  for (; x + 16 <= end; x += 16) block(std::integral_constant<int, 2>{}, x);
+  for (; x + 8 <= end; x += 8) block(std::integral_constant<int, 1>{}, x);
+  for (; x < end; ++x) {
+    float a = 0.0f;
+    for (int t = 0; t < ntaps; ++t) a = float(double(a) + line(t)[x] * k[t]);
+    if (trailing_zero) a = float(double(a) + 0.0);
+    dst[x] = a;
+  }
+}
+
+inline void widen_volume_rows_in_par_v24(const float* src, double* dst, uint8_t* valid,
+                                         int nx, size_t nrows) {
+  const bool fp_env_ok = fp_env_rn_clean();
+  #pragma omp for schedule(static)
+  for (size_t r = 0; r < nrows; ++r)
+    valid[r] = fp_env_ok && widen_line_v24(src + r * nx, dst + r * nx, nx);
+}
+
+constexpr int v24_max_wide_taps = 64;
+inline bool conv_wide_ptrs_v24(const double* const* rows, bool wide_ok,
+                               const std::vector<double>& k, float* dst, int xlo, int xhi,
+                               bool trailing_zero) {
+  if (!wide_ok || xhi - xlo < 8) return false;
+  conv_prewidened_v24([&](int t) { return rows[t]; }, k.data(),
+      static_cast<int>(k.size()), dst, xlo, xhi, trailing_zero);
+  return true;
+}
+#else
+constexpr int v24_max_wide_taps = 0;
+#endif
 
 // 4-chain AVX-512 1D contiguous X convolution over [x_lo, x_hi) (0 FMAs, exact per-tap fp32 round).
 inline void conv_row_x_4chain(const float* bp, float* drow, const double* kx, int klen,
@@ -393,6 +492,11 @@ inline void convolve_1d_x_in_par(const NEWIMAGE::volume<float>& src_vol,
   const int nz = src_vol.zsize();
   const int midx = (klen - 1) / 2;
   const int buf_len = nx + klen - 1;
+#if defined(__AVX512F__)
+  const bool prewiden = klen >= 16 && kfin_rn && use_v22 && conv_prewiden_v24_enabled() && fp_env_rn_clean();
+  std::vector<double> wide_x;
+  if (prewiden) wide_x.resize(buf_len);
+#endif
   const int64_t plane = int64_t(nx) * ny;
   if (static_cast<int>(buf.size()) < buf_len) buf.resize(static_cast<size_t>(buf_len), 0.0f);
 
@@ -438,6 +542,12 @@ inline void convolve_1d_x_in_par(const NEWIMAGE::volume<float>& src_vol,
       if (x_lo > 0) std::memset(drow, 0, static_cast<size_t>(x_lo) * sizeof(float));
       if (x_hi < nx) std::memset(drow + x_hi, 0, static_cast<size_t>(nx - x_hi) * sizeof(float));
 
+#if defined(__AVX512F__)
+      if (prewiden && x_hi - x_lo >= 8 &&
+          widen_line_v24(buf.data() + x_lo, wide_x.data() + x_lo, x_hi - x_lo + klen - 1)) {
+        conv_prewidened_v24([&](int t) { return wide_x.data() + t; }, kx, klen, drow, x_lo, x_hi, false);
+      } else
+#endif
       conv_row_x_4chain(buf.data(), drow, kx, klen, x_lo, x_hi, use_v22);
 
       if (out_xlo) {
@@ -473,11 +583,18 @@ inline void convolve_1d_y_in_par(const NEWIMAGE::volume<float>& props_vol,
                                  std::vector<double>& active_k,
                                  std::vector<float>& ext_rows,
                                  uint64_t& local_tot,
-                                 uint64_t& local_skip) {
+                                 uint64_t& local_skip,
+                                 const double* wide = nullptr,
+                                 const uint8_t* wide_valid = nullptr) {
   const int nx = props_vol.xsize();
   const int ny = props_vol.ysize();
   const int nz = props_vol.zsize();
   const int midy = (klen - 1) / 2;
+#if defined(__AVX512F__)
+  const double* wide_worker = (wide && zero_extrap && kfin_rn && fp_env_rn_clean()) ? wide : nullptr;
+#else
+  (void)wide; (void)wide_valid;
+#endif
   const int64_t plane = int64_t(nx) * ny;
   if (static_cast<int>(active_ptrs.capacity()) < klen) {
     active_ptrs.reserve(static_cast<size_t>(klen));
@@ -503,6 +620,10 @@ inline void convolve_1d_y_in_par(const NEWIMAGE::volume<float>& props_vol,
 
       bool skipped_any_zero = false;
       int row_xlo = 0, row_xhi = nx;
+#if defined(__AVX512F__)
+      const double* wide_rows[v24_max_wide_taps];
+      bool wide_ok = wide_worker != nullptr;
+#endif
 
       if (zero_extrap && kfin_rn) {
         row_xlo = nx;
@@ -532,8 +653,15 @@ inline void convolve_1d_y_in_par(const NEWIMAGE::volume<float>& props_vol,
         // only trailing omitted +0.0f taps (m_last + 1 < klen) can convert final -0.0f to +0.0f!
         for (int m = m_first; m <= m_last; ++m) {
           const int yy = y + m - midy;
-          active_ptrs.push_back(src_ptr + z * plane + int64_t(yy) * nx);
+          const size_t in_idx = static_cast<size_t>(int64_t(z) * ny + yy);
+          active_ptrs.push_back(src_ptr + in_idx * nx);
           active_k.push_back(ky[m]);
+#if defined(__AVX512F__)
+          if (wide_ok) {
+            wide_ok = wide_valid[in_idx] != 0;
+            wide_rows[m - m_first] = wide_worker + in_idx * nx;
+          }
+#endif
         }
         skipped_any_zero = (m_last + 1 < klen);
         if (!use_v22) { row_xlo = 0; row_xhi = nx; }
@@ -559,6 +687,9 @@ inline void convolve_1d_y_in_par(const NEWIMAGE::volume<float>& props_vol,
       if (row_xlo > 0) std::memset(drow, 0, static_cast<size_t>(row_xlo) * sizeof(float));
       if (row_xhi < nx) std::memset(drow + row_xhi, 0, static_cast<size_t>(nx - row_xhi) * sizeof(float));
 
+#if defined(__AVX512F__)
+      if (!conv_wide_ptrs_v24(wide_rows, wide_ok, active_k, drow, row_xlo, row_xhi, skipped_any_zero))
+#endif
       conv_row_ptrs_4chain(active_ptrs.data(), active_k.data(), static_cast<int>(active_ptrs.size()),
                            drow, row_xlo, row_xhi, skipped_any_zero, use_v22);
 
@@ -593,11 +724,18 @@ inline void convolve_1d_z_in_par(const NEWIMAGE::volume<float>& props_vol,
                                  std::vector<double>& active_k,
                                  std::vector<float>& ext_rows,
                                  uint64_t& local_tot,
-                                 uint64_t& local_skip) {
+                                 uint64_t& local_skip,
+                                 const double* wide = nullptr,
+                                 const uint8_t* wide_valid = nullptr) {
   const int nx = props_vol.xsize();
   const int ny = props_vol.ysize();
   const int nz = props_vol.zsize();
   const int midz = (klen - 1) / 2;
+#if defined(__AVX512F__)
+  const double* wide_worker = (wide && zero_extrap && kfin_rn && fp_env_rn_clean()) ? wide : nullptr;
+#else
+  (void)wide; (void)wide_valid;
+#endif
   const int64_t plane = int64_t(nx) * ny;
   if (static_cast<int>(active_ptrs.capacity()) < klen) {
     active_ptrs.reserve(static_cast<size_t>(klen));
@@ -621,6 +759,10 @@ inline void convolve_1d_z_in_par(const NEWIMAGE::volume<float>& props_vol,
 
       bool skipped_any_zero = false;
       int row_xlo = 0, row_xhi = nx;
+#if defined(__AVX512F__)
+      const double* wide_rows[v24_max_wide_taps];
+      bool wide_ok = wide_worker != nullptr;
+#endif
 
       if (zero_extrap && kfin_rn) {
         row_xlo = nx;
@@ -647,8 +789,15 @@ inline void convolve_1d_z_in_par(const NEWIMAGE::volume<float>& props_vol,
         }
         for (int m = m_first; m <= m_last; ++m) {
           const int zz = z + m - midz;
-          active_ptrs.push_back(src_ptr + zz * plane + int64_t(y) * nx);
+          const size_t in_idx = static_cast<size_t>(int64_t(zz) * ny + y);
+          active_ptrs.push_back(src_ptr + in_idx * nx);
           active_k.push_back(kz[m]);
+#if defined(__AVX512F__)
+          if (wide_ok) {
+            wide_ok = wide_valid[in_idx] != 0;
+            wide_rows[m - m_first] = wide_worker + in_idx * nx;
+          }
+#endif
         }
         skipped_any_zero = (m_last + 1 < klen);
         if (!use_v22) { row_xlo = 0; row_xhi = nx; }
@@ -674,6 +823,9 @@ inline void convolve_1d_z_in_par(const NEWIMAGE::volume<float>& props_vol,
       if (row_xlo > 0) std::memset(drow, 0, static_cast<size_t>(row_xlo) * sizeof(float));
       if (row_xhi < nx) std::memset(drow + row_xhi, 0, static_cast<size_t>(nx - row_xhi) * sizeof(float));
 
+#if defined(__AVX512F__)
+      if (!conv_wide_ptrs_v24(wide_rows, wide_ok, active_k, drow, row_xlo, row_xhi, skipped_any_zero))
+#endif
       conv_row_ptrs_4chain(active_ptrs.data(), active_k.data(), static_cast<int>(active_ptrs.size()),
                            drow, row_xlo, row_xhi, skipped_any_zero, use_v22);
     }
@@ -730,6 +882,14 @@ inline void convolve_separable_into_raw(const NEWIMAGE::volume<float>& source_in
   int32_t* xhi_b = sc.xhi_b.data();
 
   uint64_t rtot = 0, rskip = 0;
+  const bool try_wide = zero_extrap && nx >= 8 && use_v22 && conv_prewiden_v24_enabled();
+  const bool try_y = try_wide && kfin_y && ky_n >= 16 && ky_n <= v24_max_wide_taps;
+  const bool try_z = try_wide && kfin_z && kz_n >= 16 && kz_n <= v24_max_wide_taps;
+  // One persistent staging volume, reused only after each workshare barrier.
+  const bool have_wide = (try_y || try_z) && sc.ensure_wide(nv, nrows);
+  const bool wide_y = try_y && have_wide, wide_z = try_z && have_wide;
+  double* wide = sc.wide_buf.get();
+  uint8_t* wide_valid = sc.wide_valid.data();
 
   // Single fused OpenMP parallel region across X -> Y -> Z passes!
   // Implicit barriers after X and Y guarantee all reads of `source` complete before Z writes `dst`.
@@ -752,9 +912,13 @@ inline void convolve_separable_into_raw(const NEWIMAGE::volume<float>& source_in
       }
     }
 
+#if defined(__AVX512F__)
+    if (wide_y) widen_volume_rows_in_par_v24(buf_a, wide, wide_valid, nx, nrows);
+#endif
     convolve_1d_y_in_par(source, ext_vol_y.get(), buf_a, buf_b, ky, ky_n,
                          xlo_a, xhi_a, xlo_b, xhi_b, zero_extrap, kfin_y, use_v22,
-                         active_ptrs, active_k, ext_rows, rtot, rskip);
+                         active_ptrs, active_k, ext_rows, rtot, rskip,
+                         wide_y ? wide : nullptr, wide_valid);
 
     if (!zero_extrap) {
       #pragma omp single
@@ -765,9 +929,13 @@ inline void convolve_separable_into_raw(const NEWIMAGE::volume<float>& source_in
       }
     }
 
+#if defined(__AVX512F__)
+    if (wide_z) widen_volume_rows_in_par_v24(buf_b, wide, wide_valid, nx, nrows);
+#endif
     convolve_1d_z_in_par(source, ext_vol_z.get(), buf_b, dst_p, kz, kz_n,
                          xlo_b, xhi_b, zero_extrap, kfin_z, use_v22,
-                         active_ptrs, active_k, ext_rows, rtot, rskip);
+                         active_ptrs, active_k, ext_rows, rtot, rskip,
+                         wide_z ? wide : nullptr, wide_valid);
   }
 
   auto& st = cstats();
@@ -834,6 +1002,27 @@ void convolve_separable_into(const NEWIMAGE::volume<float>& source,
 }
 
 }  // namespace newimage_conv_v23
+
+// Both ABIs are retained: v23 callers and Wave 7 patched callers share one path.
+namespace newimage_conv_v24 {
+void convolve_separable_into(const NEWIMAGE::volume<float>& source,
+    const NEWMAT::ColumnVector& kx, const NEWMAT::ColumnVector& ky, const NEWMAT::ColumnVector& kz,
+    NEWIMAGE::volume<float>& dst) {
+  newimage_conv_v23::convolve_separable_into(source, kx, ky, kz, dst);
+}
+
+void convolve_separable_into(const NEWIMAGE::volume<float>& source,
+    const NEWIMAGE::volume<float>& kx, const NEWIMAGE::volume<float>& ky, const NEWIMAGE::volume<float>& kz,
+    NEWIMAGE::volume<float>& dst) {
+  newimage_conv_v23::convolve_separable_into(source, kx, ky, kz, dst);
+}
+
+void convolve_separable_into(const NEWIMAGE::volume<float>& source,
+    const NEWIMAGE::volume<double>& kx, const NEWIMAGE::volume<double>& ky, const NEWIMAGE::volume<double>& kz,
+    NEWIMAGE::volume<float>& dst) {
+  newimage_conv_v23::convolve_separable_into(source, kx, ky, kz, dst);
+}
+}  // namespace newimage_conv_v24
 
 namespace NEWIMAGE {
 

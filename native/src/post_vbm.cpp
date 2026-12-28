@@ -1,19 +1,19 @@
-// Wave 6 Sub-5s 0-bit Post-FNIRT VBM binary (`post_vbm_v23`).
-// Upgrades over post_vbm_v22:
+// Wave 7 Post-FNIRT VBM binary (`post_vbm_v24`).
+// Preserves the Wave 6 kernels; adds a fused MSF/mask pass (POST_MSF_FUSE_V24=1).
 // 1. Direct `/dev/shm` `mmap` raw-float32 NIfTI-1 reader (`POST_MMAP_READ=1`) for `brain_pve_1`,
 //    `template_GM`, `gm_JAC_nl` with strict header/orientation validation & parallel OpenMP copy
-// (`@raw_nifti_f32_mmap_eq_newimage [live]`).
+//    (``).
 // 2. Single read of `gm_to_template_warp.nii.gz` (`POST_SINGLE_WARP_READ=1`) + Wave 5 sparse 4-tap
 //    AVX-512 `asvol22::guarded_as_volume_3axis_direct_v22` via `post_asvol_v23.hpp`!
 // 3. Fixes the 4x serial `invol.backgroundval()` bug (`POST_FAST_BGVAL=1`): OpenMP border-face
-// strict zero-majority check (`@border_zero_majority_bgval_exact [live]`), cached once!
+//    strict zero-majority check (``), cached once!
 // 4. Fuses `smooth_gaussian_exact_avx512` X/Y/Z into ONE `#pragma omp parallel` region with
 //    uninitialized scratch buffers and contiguous `[m_first..m_last]` signed-zero exactness
-// (`@contiguous_active_tap_span_signed_zero_exact [live]`).
+//    (``).
 // 5. Sequential 3-file write when `gzip_rw_v23.so` parallel RFC 1952 `libdeflate` (`CPU23_PAR_GZIP=1`)
 //    is active so each file gets all 8 cores for 8-chunk compression with 100% stock FSL headers!
 //
-#include "post_asvol_v23.hpp"
+#include "post_asvol_v24.hpp"
 #include "newimage/newimageall.h"
 #include "warpfns/fnirt_file_reader.h"
 #include "warpfns/warpfns.h"
@@ -76,15 +76,47 @@ bool read_volume_shm_mmap_v23(volume<float>& target, const std::string& path) {
   if (!env_default_on("POST_MMAP_READ")) return false;
   const char* raw_dir = std::getenv("CPU18_RAW_DIR");
   if (!raw_dir || !*raw_dir) return false;
-  const size_t slash = path.find_last_of('/');
-  const std::string base = (slash == std::string::npos) ? path : path.substr(slash + 1);
+  std::string valid_path;
+  try {
+    valid_path = return_validimagefilename(path);
+  } catch (...) {
+    return false;
+  }
+  const size_t slash = valid_path.find_last_of('/');
+  const std::string base = (slash == std::string::npos) ? valid_path : valid_path.substr(slash + 1);
   if (base.size() < 7 || base.compare(base.size() - 7, 7, ".nii.gz") != 0) return false;
   const std::string mpath = std::string(raw_dir) + "/" + base + ".raw";
 
-  const int fd = ::open(mpath.c_str(), O_RDONLY);
+  // Open raw first and validate `.meta` against BOTH source identity and opened raw dev:ino.
+  struct stat src_st{};
+  if (::stat(valid_path.c_str(), &src_st) != 0 || !S_ISREG(src_st.st_mode)) return false;
+
+  const int fd = ::open(mpath.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
   if (fd < 0) return false;
   struct stat st{};
   if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 352) {
+    ::close(fd);
+    return false;
+  }
+  const std::string expected_meta =
+      std::to_string(static_cast<uint64_t>(src_st.st_dev)) + ":" +
+      std::to_string(static_cast<uint64_t>(src_st.st_ino)) + ":" +
+      std::to_string(static_cast<uint64_t>(src_st.st_size)) + ":" +
+      std::to_string(static_cast<int64_t>(src_st.st_mtim.tv_sec)) + ":" +
+      std::to_string(static_cast<int64_t>(src_st.st_mtim.tv_nsec)) + ":" +
+      std::to_string(static_cast<uint64_t>(st.st_dev)) + ":" +
+      std::to_string(static_cast<uint64_t>(st.st_ino));
+  FILE* mf = std::fopen((mpath + ".meta").c_str(), "rb");
+  if (!mf) {
+    ::close(fd);
+    return false;
+  }
+  char got_meta[224]{};
+  const size_t nmeta = std::fread(got_meta, 1, sizeof(got_meta) - 1, mf);
+  std::fclose(mf);
+  std::string got_str(got_meta, nmeta);
+  while (!got_str.empty() && (got_str.back() == '\n' || got_str.back() == '\r')) got_str.pop_back();
+  if (got_str != expected_meta) {
     ::close(fd);
     return false;
   }
@@ -143,28 +175,19 @@ bool read_volume_shm_mmap_v23(volume<float>& target, const std::string& path) {
     target.reinitialize(nx, ny, nz, 1, buf.get(), true);
     buf.release();
     set_volume_properties(niihdr, target);
-    const bool need_flip_x = (!target.RadiologicalFile);
-    if (need_flip_x) target.makeradiological(true);
+    // Delegate non-radiological / FSL_INCONSISTENT / FSL_ZERODET volumes to stock read_volume.
+    if (!target.RadiologicalFile) {
+      target.destroy();
+      return false;
+    }
 
     const float* src = reinterpret_cast<const float*>(raw + 352);
     float* dst = target.nsfbegin();
     const size_t plane = static_cast<size_t>(nx) * static_cast<size_t>(ny);
-    if (!need_flip_x) {
-      #pragma omp parallel for schedule(static)
-      for (int z = 0; z < nz; ++z) {
-        const size_t zoff = static_cast<size_t>(z) * plane;
-        std::memcpy(dst + zoff, src + zoff, plane * sizeof(float));
-      }
-    } else {
-      #pragma omp parallel for collapse(2) schedule(static)
-      for (int z = 0; z < nz; ++z) {
-        for (int y = 0; y < ny; ++y) {
-          const size_t roff = static_cast<size_t>(z) * plane + static_cast<size_t>(y) * nx;
-          const float* srow = src + roff;
-          float* drow = dst + roff;
-          for (int x = 0; x < nx; ++x) drow[x] = srow[nx - 1 - x];
-        }
-      }
+    #pragma omp parallel for schedule(static)
+    for (int z = 0; z < nz; ++z) {
+      const size_t zoff = static_cast<size_t>(z) * plane;
+      std::memcpy(dst + zoff, src + zoff, plane * sizeof(float));
     }
     return true;
   } catch (...) {
@@ -741,7 +764,7 @@ volume<float> smooth_gaussian_exact_avx512_v23(const volume<float>& src, double 
 
 int main(int argc, char** argv) {
   if (argc < 10) {
-    std::cerr << "Usage: post_vbm_v23 <gm_pve> <ref> <warp> <jac> <sigma> <out_reg> <out_msf> <out_mod> <out_s8> [profile.json]\n";
+    std::cerr << "Usage: post_vbm_v24 <gm_pve> <ref> <warp> <jac> <sigma> <out_reg> <out_msf> <out_mod> <out_s8> [profile.json]\n";
     return 2;
   }
   const std::string gm_path = argv[1];
@@ -788,7 +811,7 @@ int main(int argc, char** argv) {
 
   bool warp_fast_ok = false;
   if (single_warp) {
-    warp_fast_ok = post23::fast_spline_coef_as_vol4d(warp_orig, defvol, affmat);
+    warp_fast_ok = post24::fast_spline_coef_as_vol4d(warp_orig, defvol, affmat);
     if (warp_fast_ok) {
       if (warp_orig.RadiologicalFile) {
         warp4d_ptr = &warp_orig;
@@ -803,7 +826,7 @@ int main(int argc, char** argv) {
     FnirtFileReader fnirtfile;
     read_volume4D(warp4d_rad, warp_path);
     fnirtfile.Read(warp_path, UnknownWarps, false);
-    defvol = post23::fast_field_as_vol4d(fnirtfile);
+    defvol = post24::fast_field_as_vol4d(fnirtfile);
     affmat = fnirtfile.AffineMat();
     warp4d_ptr = &warp4d_rad;
   }
@@ -844,21 +867,30 @@ int main(int argc, char** argv) {
   const size_t wnv = static_cast<size_t>(int64_t(wx) * wy * wz);
   float* mp = msf_tmp.nsfbegin();
   const float* wp0 = warp4d.fbegin();
-  #pragma omp parallel for schedule(static)
-  for (size_t i = 0; i < wnv; ++i) {
-    float s = 0.0f;
+  auto mean_sq = [&](size_t i) -> float {
+    double s = 0.0;
     for (int t = 0; t < wt; ++t) {
       const float v = wp0[size_t(t) * wnv + i];
-      s += v * v;
+      const float sq = v * v;
+      s += static_cast<double>(sq);
     }
-    mp[i] = (wt > 0) ? (s / float(wt)) : 0.0f;
-  }
+    return (wt > 0) ? static_cast<float>(s / static_cast<double>(wt)) : 0.0f;
+  };
   volume<float> masknz(wx, wy, wz);
   masknz.copyproperties(msf_tmp);
   float* mzp = masknz.nsfbegin();
-  #pragma omp parallel for schedule(static)
-  for (size_t i = 0; i < wnv; ++i) {
-    mzp[i] = (mp[i] != 0.0f) ? 1.0f : 0.0f;
+  if (env_default_on("POST_MSF_FUSE_V24")) {
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < wnv; ++i) {
+      const float ms = mean_sq(i);
+      mp[i] = ms;
+      mzp[i] = (ms != 0.0f) ? 1.0f : 0.0f;
+    }
+  } else {
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < wnv; ++i) mp[i] = mean_sq(i);
+    #pragma omp parallel for schedule(static)
+    for (size_t i = 0; i < wnv; ++i) mzp[i] = (mp[i] != 0.0f) ? 1.0f : 0.0f;
   }
   const double msf_M = msf_tmp.mean(masknz);
   const double msf_P50 = msf_tmp.percentile(0.5f, masknz);
@@ -872,7 +904,7 @@ int main(int argc, char** argv) {
     mf.flush();
     mf.close();
     if (!mf) {
-      std::cerr << "post_vbm_v23: failed to write " << msf_path << "\n";
+      std::cerr << "post_vbm_v24: failed to write " << msf_path << "\n";
       return 4;
     }
   }
@@ -882,7 +914,7 @@ int main(int argc, char** argv) {
   const auto t_mod0 = std::chrono::steady_clock::now();
   if (jacvol.xsize() != regvol.xsize() || jacvol.ysize() != regvol.ysize() ||
       jacvol.zsize() != regvol.zsize() || jacvol.tsize() < 1) {
-    std::cerr << "post_vbm_v23: Jacobian dimension mismatch\n";
+    std::cerr << "post_vbm_v24: Jacobian dimension mismatch\n";
     return 3;
   }
   volume<float> modvol(regvol.xsize(), regvol.ysize(), regvol.zsize());
@@ -928,7 +960,7 @@ int main(int argc, char** argv) {
     if (rc0 != 0 || rc1 != 0 || rc2 != 0) save_rc = 5;
   }
   if (save_rc != 0) {
-    std::cerr << "post_vbm_v23: save_volume_dtype failed\n";
+    std::cerr << "post_vbm_v24: save_volume_dtype failed\n";
     return save_rc;
   }
   const auto t_wr1 = std::chrono::steady_clock::now();

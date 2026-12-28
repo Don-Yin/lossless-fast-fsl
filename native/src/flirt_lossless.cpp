@@ -1,4 +1,5 @@
 #include "flirt_v23_math.hpp"
+#include "flirt_v24_math.hpp"
 // Bit-exact FLIRT v8 with L1d-resident 4x4x4 empty-brick
 // octree skipping + 16-wide AVX-512 trilinear interpolation (0 contracted FMAs, 0 data races).
 #include "newimage/costfns.h"
@@ -77,6 +78,7 @@ struct CellOctreeGrid {
   int64_t nz_xmin = 1, nz_xmax = 0;
   int64_t nz_ymin = 1, nz_ymax = 0;
   int64_t nz_zmin = 1, nz_zmax = 0;
+  bool v24_bounded_samples = false;
   int halo_mode = 0;  // 0=flat, 5=5x5x5 (128f), 9=9x9x9 (729f)
   std::vector<uint64_t> brick_mask64;     // 1 bit per cell, 64 cells per 4x4x4 brick
   std::vector<uint8_t> brick8_submask;    // 1 bit per 4x4x4 sub-brick inside 8x8x8 super-brick (+4B pad)
@@ -233,11 +235,22 @@ struct CellNzCache {
         false;
 #endif
 
+#if defined(__AVX512F__)
+    std::atomic<bool> bounded_samples{(flirt24::rowfifo_on() || flirt24::slabtail_on()) &&
+        req_mode == 0 && !flirt23::toggle_micro()};
+#endif
     // Pass 1: Build bm64, L0 brick8_submask, AABB, and per-sz occupied brick counts in raw uint32_t bits!
     auto build_sz_pass1 = [&](int64_t sz_i,
                               int64_t& lxmin, int64_t& lxmax,
                               int64_t& lymin, int64_t& lymax,
                               int64_t& lzmin, int64_t& lzmax) {
+#if defined(__AVX512F__)
+      const int64_t first_z = sz_i * 8;
+      const int64_t end_z = sz_i + 1 == g->sz ? nz_dim : first_z + 8;
+      if (bounded_samples.load(std::memory_order_relaxed) &&
+          !flirt24::finite_bounded_samples(tv + first_z * plane, size_t((end_z - first_z) * plane)))
+        bounded_samples.store(false, std::memory_order_relaxed);
+#endif
       const int64_t bz_lo = sz_i << 1;
       const int64_t bz_hi = std::min(g->bz, bz_lo + 2);
       int64_t occ4 = 0, occ8 = 0;
@@ -447,6 +460,9 @@ struct CellNzCache {
       }
     }
 
+#if defined(__AVX512F__)
+    g->v24_bounded_samples = bounded_samples.load(std::memory_order_relaxed);
+#endif
     if (g_xmax >= g_xmin) {
       g->nz_xmin = g_xmin; g->nz_xmax = g_xmax;
       g->nz_ymin = g_ymin; g->nz_ymax = g_ymax;
@@ -490,6 +506,38 @@ inline bool fast_in_interp_bounds(int64_t tx, int64_t ty, int64_t tz, float x, f
   return (ix >= 0 && iy >= 0 && iz >= 0 && ix + 1 < tx && iy + 1 < ty && iz + 1 < tz);
 }
 
+__attribute__((always_inline)) inline void finish_findrangex_v24(
+    unsigned int& xmin1, unsigned int& xmax1, float o1, float o2, float o3,
+    float a11, float a21, float a31, float xb2, float yb2, float zb2,
+    uint64_t& rows_cnt, uint64_t& o1_hits) {
+  ++rows_cnt;
+  const unsigned int xminT = xmin1, xmaxT = xmax1;
+  float x = o1, y = o2, z = o3;
+  x += xminT * a11; y += xminT * a21; z += xminT * a31;
+
+  const unsigned int N = xmaxT - xminT;
+  if (x >= 0.0f && x <= xb2 && y >= 0.0f && y <= yb2 && z >= 0.0f && z <= zb2) {
+    const double max_c = double(std::max({xb2, yb2, zb2})) + 1.0;
+    const double margin = double(N) * max_c * 2.0e-7 + 1.0e-4;
+    const double xe = double(x) + double(N) * double(a11);
+    const double ye = double(y) + double(N) * double(a21);
+    const double ze = double(z) + double(N) * double(a31);
+    if (xe >= margin && xe <= double(xb2) - margin &&
+        ye >= margin && ye <= double(yb2) - margin &&
+        ze >= margin && ze <= double(zb2) - margin) {
+      ++o1_hits;
+      return;
+    }
+  }
+  for (unsigned int xc = xminT; xc <= xmaxT; ++xc) {
+    const bool inbounds = ((x <= xb2) && (x >= 0.0f) && (y <= yb2) && (y >= 0.0f) &&
+                           (z <= zb2) && (z >= 0.0f));
+    if ((xc == xmin1) && (!inbounds)) xmin1++;
+    else if (!inbounds) { xmax1 = xc - 1; return; }
+    x += a11; y += a21; z += a31;
+  }
+}
+
 __attribute__((always_inline)) inline void certified_findrangex(unsigned int& xmin1, unsigned int& xmax1,
                                  float o1, float o2, float o3,
                                  float a11, float a21, float a31,
@@ -522,32 +570,8 @@ __attribute__((always_inline)) inline void certified_findrangex(unsigned int& xm
   xmax1 = static_cast<unsigned int>(flirt23::fast_floorf(xmax0));
   if (xmax1 < xmin1) return;
 
-  ++rows_cnt;
-  const unsigned int xminT = xmin1, xmaxT = xmax1;
-  float x = o1, y = o2, z = o3;
-  x += xminT * a11; y += xminT * a21; z += xminT * a31;
-
-  const unsigned int N = xmaxT - xminT;
-  if (x >= 0.0f && x <= xb2 && y >= 0.0f && y <= yb2 && z >= 0.0f && z <= zb2) {
-    const double max_c = double(std::max({xb2, yb2, zb2})) + 1.0;
-    const double margin = double(N) * max_c * 2.0e-7 + 1.0e-4;
-    const double xe = double(x) + double(N) * double(a11);
-    const double ye = double(y) + double(N) * double(a21);
-    const double ze = double(z) + double(N) * double(a31);
-    if (xe >= margin && xe <= double(xb2) - margin &&
-        ye >= margin && ye <= double(yb2) - margin &&
-        ze >= margin && ze <= double(zb2) - margin) {
-      ++o1_hits;
-      return;
-    }
-  }
-  for (unsigned int xc = xminT; xc <= xmaxT; ++xc) {
-    const bool inbounds = ((x <= xb2) && (x >= 0.0f) && (y <= yb2) && (y >= 0.0f) &&
-                           (z <= zb2) && (z >= 0.0f));
-    if ((xc == xmin1) && (!inbounds)) xmin1++;
-    else if (!inbounds) { xmax1 = xc - 1; return; }
-    x += a11; y += a21; z += a31;
-  }
+  finish_findrangex_v24(xmin1, xmax1, o1, o2, o3, a11, a21, a31,
+                       xb2, yb2, zb2, rows_cnt, o1_hits);
 }
 
 __attribute__((always_inline)) inline bool propose_unit_slab(unsigned int xmin, unsigned int xmax,
@@ -776,6 +800,29 @@ struct alignas(64) LocalStats23 {
   uint64_t vox = 0, slab = 0, bskip = 0, zskip = 0, unit = 0, rows = 0, o1 = 0;
 };
 
+static inline float reduce_bins_v24(float* numy, float* sumy, float* sumy2, int no_bins) {
+  float corr_ratio = 0.0f, var = 0.0f, totsumy = 0.0f, totsumy2 = 0.0f, numtoty = 0.0f;
+  numy[no_bins - 1] += numy[no_bins];
+  sumy[no_bins - 1] += sumy[no_bins];
+  sumy2[no_bins - 1] += sumy2[no_bins];
+  numy[no_bins] = 0.0f; sumy[no_bins] = 0.0f; sumy2[no_bins] = 0.0f;
+
+  for (int b = 0; b < no_bins; ++b) {
+    if (numy[b] > 2.0f) {
+      numtoty += numy[b];
+      totsumy += sumy[b];
+      totsumy2 += sumy2[b];
+      var = (sumy2[b] - sumy[b] * sumy[b] / numy[b]) / (numy[b] - 1);
+      corr_ratio += var * ((float)numy[b]);
+    }
+  }
+  if (numtoty > 0) corr_ratio /= ((float)numtoty);
+  if (numtoty > 1) var = (totsumy2 - totsumy * totsumy / numtoty) / (numtoty - 1);
+  if (var > 0.0f) corr_ratio /= var;
+
+  return ((numtoty <= 1) || (var <= 0.0f)) ? 0.0f : (1.0f - corr_ratio);
+}
+
 struct EvalParams23 {
   const float* tv = nullptr;
   const CellOctreeGrid* gptr = nullptr;
@@ -803,12 +850,22 @@ struct EvalParams23 {
   float aabb_fL1 = 0.0f, aabb_fU1 = 0.0f, aabb_fL2 = 0.0f, aabb_fU2 = 0.0f, aabb_fL3 = 0.0f, aabb_fU3 = 0.0f;
 };
 
+#if defined(__AVX512F__)
+static inline bool row_geometry_safe_v24(const EvalParams23& p, bool rn_even, const float a[3][4]) {
+  return rn_even && p.rx > 0 && p.ry > 0 && p.rz > 0 &&
+      p.rx <= 65535u && p.ry <= 65535u && p.rz <= 65535u &&
+      std::isfinite(p.smoothx) && std::isfinite(p.smoothy) && std::isfinite(p.smoothz) &&
+      p.smoothx > 0.f && p.smoothy > 0.f && p.smoothz > 0.f &&
+      flirt24::finite_bounded_ray(a, p.rx, p.ry, p.rz);
+}
+#endif
+
 // Core per-z-range kernel specialized on <HALO_MODE, USE_U8, IS_DIRECT>:
 // - HALO_MODE == 0: flat tv; HALO_MODE == 5: 5x5x5 128f halo bricks; HALO_MODE == 9: 9x9x9 729f halo bricks
 // - USE_U8: compact uint8_t bindex_u8 (16B SSE load + ptest) vs int32_t bindex
 // - IS_DIRECT == true: writes directly into numy/sumy/sumy2 with RLE uint32_t runs[] (serial or Chunk 0)
 // - IS_DIRECT == false: writes into WorkerArena23 (4B unit ValBlock23 + rare 12B BdrBlock23 + NumBlock23)
-template <int HALO_MODE, bool USE_U8, bool IS_DIRECT, bool USE_MICRO = false>
+template <int HALO_MODE, bool USE_U8, bool IS_DIRECT, bool USE_MICRO = false, bool USE_FIFO = false, bool USE_TAIL = false>
 static inline void eval_z_range_v23(
     const EvalParams23& P,
     unsigned int z_lo, unsigned int z_hi,
@@ -958,6 +1015,65 @@ static inline void eval_z_range_v23(
   alignas(64) int32_t buf_off[32]{}, buf_b[32]{};
   alignas(64) float buf_dx[32]{}, buf_dy[32]{}, buf_dz[32]{}, out16[16]{};
   int act_cnt = 0;
+  const float affine24[3][4] = {{a11,a12,a13,a14},{a21,a22,a23,a24},{a31,a32,a33,a34}};
+  const flirt24::FlatInterp flat24{l_tv, int(l_tx), int(l_ty), int(l_tz),
+                                  {xb2,yb2,zb2}, {smoothx,smoothy,smoothz}, padval};
+  const bool row16_on = flirt24::row16_prologue_on() &&
+      row_geometry_safe_v24(P, rn_even, affine24);
+  constexpr bool fifo_on = USE_FIFO;
+  constexpr bool use_mask_tail = USE_TAIL;
+  flirt24::Row16 rows24;
+  flirt24::EventFifo fifo24;
+
+  auto flush_fifo = [&]() __attribute__((noinline)) {
+    const unsigned n = std::min(fifo24.n, 16u);
+    alignas(64) float val[16], w[16];
+    flirt24::eval_fifo_packet(flat24, fifo24, n, val, w);
+    for (unsigned i = 0; i < n; ++i) {
+      const int b = fifo24.bin[i];
+      if ((fifo24.frac >> i) & 1u) {
+        if constexpr (IS_DIRECT) {
+          flirt23::binade_jump_add1(numy[b], fifo24.preceding[i], rn_even);
+          numy[b] += w[i];
+          if (val[i] != 0.f) {
+            const float wv = w[i] * val[i];
+            sumy[b] += wv;
+            sumy2[b] += wv * val[i];
+          }
+        } else {
+          arena->push_num_frac(b, fifo24.preceding[i], w[i]);
+          if (val[i] != 0.f) arena->push_bdr(b, w[i], val[i]);
+        }
+      } else if (val[i] != 0.f) {
+        push_val_unit(b, val[i]);
+      }
+    }
+    fifo24.n -= n;
+    fifo24.raw = fifo24.frac = 0;
+    // Only a compressed unit-slab append can have overflow into the next packet.
+    if (fifo24.n) {
+      const auto k = flirt24::lanes16(fifo24.n);
+      _mm512_store_si512(fifo24.off, _mm512_maskz_loadu_epi32(k, fifo24.off + 16));
+      _mm512_store_si512(fifo24.bin, _mm512_maskz_loadu_epi32(k, fifo24.bin + 16));
+      _mm512_store_ps(fifo24.x, _mm512_maskz_loadu_ps(k, fifo24.x + 16));
+      _mm512_store_ps(fifo24.y, _mm512_maskz_loadu_ps(k, fifo24.y + 16));
+      _mm512_store_ps(fifo24.z, _mm512_maskz_loadu_ps(k, fifo24.z + 16));
+    }
+  };
+  auto push_raw = [&](int b, float x, float y, float z, bool frac) __attribute__((always_inline)) {
+    const unsigned l = fifo24.n++;
+    fifo24.raw |= uint16_t(1u << l);
+    if (frac) {
+      fifo24.frac |= uint16_t(1u << l);
+      fifo24.preceding[l] = runs[b];
+      runs[b] = 0u;
+    } else {
+      ++runs[b];
+    }
+    fifo24.bin[l] = b;
+    fifo24.x[l] = x; fifo24.y[l] = y; fifo24.z[l] = z;
+    if (fifo24.n == 16) flush_fifo();
+  };
 
   auto flush_buf16 = [&]() __attribute__((always_inline)) {
     const __m512i voff = _mm512_load_si512(buf_off);
@@ -1130,7 +1246,26 @@ static inline void eval_z_range_v23(
           vix);
     }
 
-    if (act_mask == 0xFFFF && act_cnt == 0) {
+    if (fifo_on) {
+      const auto vb = all_b0 ? v_zero : (USE_U8 ? _mm512_cvtepu8_epi32(vb16_u8) : vb16_i32);
+      _mm512_mask_compressstoreu_epi32(fifo24.off + fifo24.n, act_mask, voff);
+      _mm512_mask_compressstoreu_epi32(fifo24.bin + fifo24.n, act_mask, vb);
+      _mm512_mask_compressstoreu_ps(fifo24.x + fifo24.n, act_mask, vdx);
+      _mm512_mask_compressstoreu_ps(fifo24.y + fifo24.n, act_mask, vdy);
+      _mm512_mask_compressstoreu_ps(fifo24.z + fifo24.n, act_mask, vdz);
+      fifo24.n += __builtin_popcount(act_mask);
+      if (fifo24.n >= 16) flush_fifo();
+    } else if (use_mask_tail && k_valid != 0xFFFF && __builtin_popcount(act_mask) >= 4) {
+      // Previous unit events were drained first. Scatter-free, no cross-row
+      // state: only occupied cells of this one certified slab tail are gathered.
+      const __m512 vr = flirt23::tri_interp_reg16_masked(tri_base, tri_sy, tri_sz, voff, vdx, vdy, vdz, act_mask);
+      _mm512_store_ps(out16, vr);
+      for (unsigned m = act_mask; m; m &= m - 1) {
+        const unsigned l = __builtin_ctz(m);
+        const float val = out16[l];
+        if (val != 0.f) push_val_unit(USE_U8 ? static_cast<int>(bptr_u8[l]) : bptr_i32[l], val);
+      }
+    } else if (act_mask == 0xFFFF && act_cnt == 0) {
       const __m512 vr = flirt23::tri_interp_reg16(tri_base, tri_sy, tri_sz, voff, vdx, vdy, vdz);
       _mm512_store_ps(out16, vr);
       if (__builtin_expect(all_b0, 1)) {
@@ -1162,17 +1297,69 @@ static inline void eval_z_range_v23(
   };
 #endif
 
+  auto border_or_fifo = [&](unsigned x, unsigned xmin, unsigned xmax, int b,
+                            float o1, float o2, float o3) __attribute__((always_inline)) {
+#if defined(__AVX512F__)
+    if (fifo_on) {
+      if ((x == xmin || x == xmax) && !fast_in_interp_bounds(l_tx, l_ty, l_tz, o1, o2, o3)) return;
+      ++st.vox;
+      const bool frac = o1 < smoothx || (xb2 - o1) < smoothx ||
+                        o2 < smoothy || (yb2 - o2) < smoothy ||
+                        o3 < smoothz || (zb2 - o3) < smoothz;
+      if (!frac) ++st.unit;
+      push_raw(b, o1, o2, o3, frac);
+      return;
+    }
+#endif
+    eval_border(x, xmin, xmax, b, o1, o2, o3);
+  };
+  auto tail_or_fifo = [&](int b, float o1, float o2, float o3) __attribute__((always_inline)) {
+#if defined(__AVX512F__)
+    if (fifo_on) {
+      push_raw(b, o1, o2, o3, false);
+      return;
+    }
+#endif
+    ++runs[b];
+    const int ix = static_cast<int>(o1), iy = static_cast<int>(o2), iz = static_cast<int>(o3);
+    float val = 0.f;
+    if (scalar_eval_cell(ix, iy, iz, o1, o2, o3, val) && val != 0.f) push_val_unit(b, val);
+  };
   for (unsigned int z = z_lo; z < z_hi; ++z) {
     const size_t z_row = static_cast<size_t>(z) * ry;
     const int64_t z_off = static_cast<int64_t>(z) * static_cast<int64_t>(ry) * static_cast<int64_t>(rx);
     for (unsigned int y = 0; y <= yb1; ++y) {
-      float o1 = y * a12 + z * a13 + a14;
-      float o2 = y * a22 + z * a23 + a24;
-      float o3 = y * a32 + z * a33 + a34;
+      float o1, o2, o3;
       unsigned int xmin, xmax;
-      certified_findrangex(xmin, xmax, o1, o2, o3, a11, a21, a31, xb1, xb2, yb2, zb2, st.rows, st.o1);
-      if (xmax < xmin) continue;
-      o1 += xmin * a11; o2 += xmin * a21; o3 += xmin * a31;
+#if defined(__AVX512F__)
+      if (row16_on) {
+        const unsigned lane = y & 15u;
+        if (lane == 0) {
+          const unsigned nr = std::min(16u, ry - y);
+          flirt24::range16(rows24, y, z, xb1, affine24, flat24.b);
+          for (unsigned j = 0; j < nr; ++j) {
+            auto& mn = rows24.xmin[j]; auto& mx = rows24.xmax[j];
+            if (mx < mn) continue;
+            finish_findrangex_v24(mn, mx, rows24.o[0][j], rows24.o[1][j], rows24.o[2][j],
+                                  a11, a21, a31, xb2, yb2, zb2, st.rows, st.o1);
+            rows24.o[0][j] += mn * a11; rows24.o[1][j] += mn * a21; rows24.o[2][j] += mn * a31;
+          }
+          if (l_bm64) flirt24::slab16(rows24, nr, affine24, flat24.b, flat24.sm, max_c);
+        }
+        xmin = rows24.xmin[lane]; xmax = rows24.xmax[lane];
+        if (xmax < xmin) continue;
+        o1 = rows24.o[0][lane]; o2 = rows24.o[1][lane]; o3 = rows24.o[2][lane];
+      } else
+#endif
+      {
+        o1 = y * a12 + z * a13 + a14;
+        o2 = y * a22 + z * a23 + a24;
+        o3 = y * a32 + z * a33 + a34;
+        certified_findrangex(xmin, xmax, o1, o2, o3, a11, a21, a31, xb1, xb2, yb2, zb2, st.rows, st.o1);
+        if (xmax < xmin) continue;
+        o1 += xmin * a11; o2 += xmin * a21; o3 += xmin * a31;
+
+      }
 
       const int64_t row_off = z_off + static_cast<int64_t>(y) * static_cast<int64_t>(rx);
       const int* const brow_i32 = P.bindex + row_off;
@@ -1188,13 +1375,20 @@ static inline void eval_z_range_v23(
       };
 
       unsigned int xu0 = 1, xu1 = 0;
-      const bool has_prop = (l_bm64 != nullptr) && propose_unit_slab(
+      bool has_prop;
+#if defined(__AVX512F__)
+      if (row16_on && l_bm64) {
+        xu0 = rows24.xu0[y & 15u]; xu1 = rows24.xu1[y & 15u];
+        has_prop = xu0 <= xu1;
+      } else
+#endif
+      has_prop = (l_bm64 != nullptr) && propose_unit_slab(
           xmin, xmax, o1, o2, o3, a11, a21, a31, xb2, yb2, zb2, smoothx, smoothy, smoothz, xu0, xu1);
 
       unsigned int x = xmin;
       if (has_prop) {
         for (; x < xu0; ++x) {
-          eval_border(x, xmin, xmax, get_b(x), o1, o2, o3);
+          border_or_fifo(x, xmin, xmax, get_b(x), o1, o2, o3);
           o1 += a11; o2 += a21; o3 += a31;
         }
         if (verify_unit_slab_start(o1, o2, o3, a11, a21, a31, xu1 - xu0,
@@ -1311,30 +1505,28 @@ static inline void eval_z_range_v23(
                   }
                 }
               } else {
-                // Default L1i/DSB-compact single process_chunk16 loop + fast scalar cell_is_nz64 tail!
-                for (; x + 15u <= x_end; x += 16u) {
+                // One call site for full and masked unit tails. Only the exact
+                // coordinate recurrence remains lane-serial, not interpolation.
+                while (x <= x_end && (fifo_on || x_end - x >= (use_mask_tail ? 7u : 15u))) {
+                  const unsigned n = (fifo_on || use_mask_tail) ? std::min(16u, x_end - x + 1u) : 16u;
+                  if (use_mask_tail && n < 16u && act_cnt > 0) flush_tail();
                   alignas(64) float o1a[16], o2a[16], o3a[16];
-                  for (int l = 0; l < 16; ++l) {
+                  for (unsigned l = 0; l < n; ++l) {
                     o1a[l] = o1; o2a[l] = o2; o3a[l] = o3;
                     o1 += a11; o2 += a21; o3 += a31;
                   }
-                  process_chunk16(_mm512_load_ps(o1a), _mm512_load_ps(o2a), _mm512_load_ps(o3a),
-                                  USE_U8 ? (brow_u8 + x) : nullptr,
-                                  USE_U8 ? nullptr : (brow_i32 + x),
-                                  static_cast<__mmask16>(0xFFFF), 16);
+                  const auto mask = flirt24::lanes16(n);
+                  process_chunk16(_mm512_maskz_load_ps(mask, o1a), _mm512_maskz_load_ps(mask, o2a),
+                                  _mm512_maskz_load_ps(mask, o3a), USE_U8 ? (brow_u8 + x) : nullptr,
+                                  USE_U8 ? nullptr : (brow_i32 + x), mask, int(n));
+                  x += n;
                 }
               }
-              if (act_cnt > 0) flush_tail();
+              if (!fifo_on && act_cnt > 0) flush_tail();
             }
 #endif
             for (; x <= x_end; ++x) {
-              const int b = get_b(x);
-              ++runs[b];
-              const int ix = static_cast<int>(o1), iy = static_cast<int>(o2), iz = static_cast<int>(o3);
-              float val = 0.0f;
-              if (scalar_eval_cell(ix, iy, iz, o1, o2, o3, val) && val != 0.0f) {
-                push_val_unit(b, val);
-              }
+              tail_or_fifo(get_b(x), o1, o2, o3);
               o1 += a11; o2 += a21; o3 += a31;
             }
             // RightAir O(1) certified skip after ActiveBox [x_end + 1, xu1]
@@ -1348,13 +1540,7 @@ static inline void eval_z_range_v23(
                 x = xu1 + 1u;
               } else {
                 for (; x <= xu1; ++x) {
-                  const int b = get_b(x);
-                  ++runs[b];
-                  const int ix = static_cast<int>(o1), iy = static_cast<int>(o2), iz = static_cast<int>(o3);
-                  float val = 0.0f;
-                  if (scalar_eval_cell(ix, iy, iz, o1, o2, o3, val) && val != 0.0f) {
-                    push_val_unit(b, val);
-                  }
+                  tail_or_fifo(get_b(x), o1, o2, o3);
                   o1 += a11; o2 += a21; o3 += a31;
                 }
               }
@@ -1363,11 +1549,14 @@ static inline void eval_z_range_v23(
         }
       }
       for (; x <= xmax; ++x) {
-        eval_border(x, xmin, xmax, get_b(x), o1, o2, o3);
+        border_or_fifo(x, xmin, xmax, get_b(x), o1, o2, o3);
         o1 += a11; o2 += a21; o3 += a31;
       }
     }
   }
+#if defined(__AVX512F__)
+  if (fifo_on && fifo24.n) flush_fifo();
+#endif
 }
 
 template <bool IS_DIRECT>
@@ -1382,6 +1571,24 @@ static inline void dispatch_z_range_v23(
     flirt23::WorkerArena23* arena,
     LocalStats23& st) {
   const bool u8 = (P.bindex_u8 != nullptr);
+#if defined(__AVX512F__)
+  // The default instantiation contains no FIFO packet dispatch or state.
+  if (P.halo_mode == 0 && !P.use_micro && P.vox32_safe && P.gptr && P.gptr->v24_bounded_samples &&
+      flirt24::rowfifo_on() && std::fabs(P.padval) <= 1.e12f) {
+    const float a[3][4] = {{P.a11,P.a12,P.a13,P.a14},{P.a21,P.a22,P.a23,P.a24},{P.a31,P.a32,P.a33,P.a34}};
+    if (row_geometry_safe_v24(P, rn_even, a)) {
+      if (u8) eval_z_range_v23<0,true,IS_DIRECT,false,true>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
+      else    eval_z_range_v23<0,false,IS_DIRECT,false,true>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
+      return;
+    }
+  }
+  if (P.halo_mode == 0 && !P.use_micro && P.vox32_safe && P.gptr && P.gptr->v24_bounded_samples &&
+      rn_even && flirt24::slabtail_on()) {
+    if (u8) eval_z_range_v23<0,true,IS_DIRECT,false,false,true>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
+    else    eval_z_range_v23<0,false,IS_DIRECT,false,false,true>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
+    return;
+  }
+#endif
   if (__builtin_expect(P.halo_mode == 0 && !P.use_micro, 1)) {
     if (u8) eval_z_range_v23<0, true,  IS_DIRECT, false>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
     else    eval_z_range_v23<0, false, IS_DIRECT, false>(P, z_lo, z_hi, rn_even, numy, sumy, sumy2, runs, arena, st);
@@ -1471,6 +1678,7 @@ static inline void replay_bin_chunks_v23(
   float sy_acc = job.sumy[b];
   float sy2_acc = job.sumy2[b];
   const int K = job.K;
+  const bool fold0 = b == 0 && rn_even && flirt24::intfold_on();
   const int stride = job.stride;
   const flirt23::ChunkBinMeta23* const meta = job.ws->chunk_meta.data();
 
@@ -1491,11 +1699,7 @@ static inline void replay_bin_chunks_v23(
       for (const flirt23::ValBlock23* vb = m.val_head; vb != nullptr; vb = vb->next) {
         const float* const __restrict__ vp = vb->v;
         const uint32_t cnt = vb->cnt;
-        for (uint32_t i = 0; i < cnt; ++i) {
-          const float v = vp[i];
-          sy_acc += v;
-          sy2_acc += v * v;
-        }
+        flirt24::replay_unit_block(vp, cnt, sy_acc, sy2_acc, fold0);
       }
     } else {
       const flirt23::ValBlock23* vb = m.val_head;
@@ -1507,11 +1711,7 @@ static inline void replay_bin_chunks_v23(
           const uint32_t need = target - cur_pos;
           const uint32_t take = (avail < need) ? avail : need;
           const float* const __restrict__ vp = vb->v + vb_i;
-          for (uint32_t k = 0; k < take; ++k) {
-            const float v = vp[k];
-            sy_acc += v;
-            sy2_acc += v * v;
-          }
+          flirt24::replay_unit_block(vp, take, sy_acc, sy2_acc, fold0);
           vb_i += take;
           cur_pos += take;
           if (vb_i == vb->cnt) {
@@ -1533,11 +1733,7 @@ static inline void replay_bin_chunks_v23(
       while (vb != nullptr) {
         const float* const __restrict__ vp = vb->v + vb_i;
         const uint32_t rem = vb->cnt - vb_i;
-        for (uint32_t k = 0; k < rem; ++k) {
-          const float v = vp[k];
-          sy_acc += v;
-          sy2_acc += v * v;
-        }
+        flirt24::replay_unit_block(vp, rem, sy_acc, sy2_acc, fold0);
         vb = vb->next;
         vb_i = 0u;
       }
@@ -1592,7 +1788,11 @@ static inline void eval_2mm_worker_v23(int sub_tid, int nt, ChunkJob23& job, Bar
   }
 
   // Single barrier separating Stage 1 and Stage 2!
-  mid_barrier();
+  if constexpr (std::is_same<decltype(mid_barrier()), bool>::value) {
+    if (!mid_barrier()) return;  // canceled: chunk metadata may be incomplete
+  } else {
+    mid_barrier();  // unmodified v23 team barriers
+  }
 
   // Stage 2: Direct sub_tid==0 -> b=0 (crushes b=0 straggler!), dynamic 1..no_bins across all workers!
   if (K > 1) {
@@ -1690,6 +1890,122 @@ struct alignas(64) SubTeamCtx23 {
   }
 };
 
+
+#if defined(_OPENMP)
+// Idle workers never claim another optimizer. A candidate leader borrows an
+// immutable snapshot of their ranks at a cost boundary. Only selected tickets
+// publish the current job; retirement waits for each selected worker's release.
+struct Handoff4 {
+  struct alignas(64) Ticket { std::atomic<unsigned> generation{0}; int rank = 0; };
+  Ticket ticket[8];
+  alignas(64) std::atomic<unsigned> idle{0}, arrived{0}, mid{0}, done{0};
+  std::atomic<bool> busy{false}, failed{false};
+  std::atomic_flag err_lock = ATOMIC_FLAG_INIT;
+  std::exception_ptr err;
+  unsigned seq = 0, team_size = 1;
+  const bool persist_2mm;
+  ChunkJob23 job;
+  flirt23::ChunkParWorkspace ws;
+
+  explicit Handoff4(bool persist = false) : persist_2mm(persist) {}
+  bool accepts(int64_t nv) const {
+    return persist_2mm ? nv >= 250000 : nv >= 40000 && nv < 250000;
+  }
+
+  void record_err() noexcept {
+    unsigned spins = 0;
+    while (err_lock.test_and_set(std::memory_order_acquire)) flirt24::idle_wait(spins);
+    if (!err) err = std::current_exception();
+    // The cancellation/publication handshake uses one sequentially consistent
+    // order across failed and busy, including failures from unrelated leaders.
+    failed.store(true, std::memory_order_seq_cst);
+    err_lock.clear(std::memory_order_release);
+  }
+
+  void eval(int rank, unsigned generation) noexcept {
+    if (failed.load(std::memory_order_acquire)) return;
+    try {
+      eval_2mm_worker_v23(rank, team_size, job, [&]() {
+        if (arrived.fetch_add(1, std::memory_order_acq_rel) + 1 == team_size) {
+          mid.store(generation, std::memory_order_release);
+        } else {
+          unsigned spins = 0;
+          while (mid.load(std::memory_order_acquire) != generation && !failed.load(std::memory_order_acquire))
+            flirt24::idle_wait(spins);
+        }
+        return !failed.load(std::memory_order_acquire);
+      });
+    } catch (...) {
+      record_err();
+    }
+  }
+
+  bool try_eval(const EvalParams23& p, float* num, float* sum, float* sq, LocalStats23& st) {
+    if (failed.load(std::memory_order_acquire)) std::rethrow_exception(err);
+    if (!idle.load(std::memory_order_acquire) || busy.exchange(true, std::memory_order_seq_cst)) return false;
+    struct Unlock { std::atomic<bool>& flag; ~Unlock() { flag.store(false, std::memory_order_seq_cst); } } unlock{busy};
+    // Acquire the publication lease BEFORE rechecking failure. A canceled
+    // donor can exit after the lease drops: no new tickets can follow it.
+    if (failed.load(std::memory_order_seq_cst)) std::rethrow_exception(err);
+    const unsigned mask = idle.load(std::memory_order_acquire);
+    team_size = 1u + __builtin_popcount(mask);
+    job.P = p; job.numy = num; job.sumy = sum; job.sumy2 = sq; job.ws = &ws;
+    job.stride = ws.bins_cap; job.K = build_z_chunks_v23(p, job.bd);
+    job.next_chunk.store(1, std::memory_order_relaxed);
+    job.next_bin.store(1, std::memory_order_relaxed);
+    arrived.store(0, std::memory_order_relaxed);
+    done.store(0, std::memory_order_relaxed);
+    ++seq;
+    int rank = 1;
+    for (unsigned m = mask; m; m &= m - 1) {
+      auto& t = ticket[__builtin_ctz(m)];
+      t.rank = rank++;
+      t.generation.store(seq, std::memory_order_release);
+    }
+    eval(0, seq);
+    unsigned spins = 0;
+    while (done.load(std::memory_order_acquire) + 1 < team_size && !failed.load(std::memory_order_acquire))
+      flirt24::idle_wait(spins);
+    if (failed.load(std::memory_order_acquire)) {
+      // Rendezvous is canceled, but all published tickets must acknowledge
+      // before this frame's accumulators die. Even skipped jobs acknowledge.
+      while (done.load(std::memory_order_acquire) + 1 < team_size) flirt24::idle_wait(spins);
+      std::rethrow_exception(err);  // caught by the outer team, not by OpenMP
+    }
+    if (auto* t = flirt24::phase_trace()) {
+      auto& counter = persist_2mm ? t->persist2_evals : t->handoff4_donated_evals;
+      counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (p.want_prof) {
+      for (unsigned i = 0; i < team_size; ++i) {
+        const auto& s = job.tl_stats[i];
+        st.vox += s.vox; st.slab += s.slab; st.bskip += s.bskip; st.zskip += s.zskip;
+        st.unit += s.unit; st.rows += s.rows; st.o1 += s.o1;
+      }
+    }
+    return true;
+  }
+
+  void donate(unsigned tid) {
+    idle.fetch_or(1u << tid, std::memory_order_acq_rel);
+    unsigned seen = 0, spins = 0;
+    for (;;) {
+      const unsigned gen = ticket[tid].generation.load(std::memory_order_acquire);
+      if (gen != seen) {
+        seen = gen;
+        eval(ticket[tid].rank, gen);
+        done.fetch_add(1, std::memory_order_acq_rel);
+      } else if (idle.load(std::memory_order_acquire) == 255u ||
+                 (failed.load(std::memory_order_seq_cst) && !busy.load(std::memory_order_seq_cst))) {
+        return;
+      } else {
+        flirt24::idle_wait(spins);
+      }
+    }
+  }
+};
+static thread_local Handoff4* tl_handoff4 = nullptr;
+#endif
 static thread_local SubTeamCtx23* tl_subteam_leader = nullptr;
 
 inline SubTeamCtx23& uf12_team(int idx) {
@@ -1700,6 +2016,73 @@ inline SubTeamCtx23& uf12_team(int idx) {
 }  // namespace
 
 }  // namespace NEWIMAGE
+
+namespace flirt24 {
+void run_handoff4(size_t n, int bins, void (*work)(size_t, void*), void* ctx) {
+#if defined(_OPENMP)
+  NEWIMAGE::Handoff4 pool;
+  pool.ws.ensure(8, bins);
+  if (auto* t = phase_trace()) {
+    t->handoff4_calls.fetch_add(1, std::memory_order_relaxed);
+    if (n <= 64) t->handoff4_batch_sizes[n].fetch_add(1, std::memory_order_relaxed);
+  }
+  std::atomic<size_t> next{0};
+  #pragma omp parallel num_threads(8)
+  {
+    const bool donate = omp_get_num_threads() == 8;
+    NEWIMAGE::tl_handoff4 = donate ? &pool : nullptr;
+    try {
+      while (!pool.failed.load(std::memory_order_acquire)) {
+        const size_t k = next.fetch_add(1, std::memory_order_relaxed);
+        if (k >= n) break;
+        work(k, ctx);
+      }
+    } catch (...) {
+      pool.record_err();
+    }
+    NEWIMAGE::tl_handoff4 = nullptr;
+    if (donate) pool.donate(static_cast<unsigned>(omp_get_thread_num()));
+  }
+  if (pool.err) std::rethrow_exception(pool.err);
+#else
+  (void)bins;
+  for (size_t k = 0; k < n; ++k) work(k, ctx);
+#endif
+}
+// Keep one team per serial Powell strategy1 invocation. The original caller
+// remains tid 0; only cost evaluations are distributed, never optimizer state.
+void run_persist2(int bins, void (*work)(void*), void* ctx) {
+#if defined(_OPENMP)
+  NEWIMAGE::Handoff4 pool(true);
+  pool.ws.ensure(8, bins);
+  if (auto* t = phase_trace()) t->persist2_calls.fetch_add(1, std::memory_order_relaxed);
+  #pragma omp parallel num_threads(8)
+  {
+    unsigned tid = static_cast<unsigned>(omp_get_thread_num());
+    if (omp_get_num_threads() != 8) {
+      if (tid == 0) {
+        try { work(ctx); } catch (...) { pool.record_err(); }
+      }
+    } else {
+      if (tid != 0) pool.idle.fetch_or(1u << tid, std::memory_order_acq_rel);
+      #pragma omp barrier
+      if (tid == 0) {
+        NEWIMAGE::tl_handoff4 = &pool;
+        try { work(ctx); } catch (...) { pool.record_err(); }
+        NEWIMAGE::tl_handoff4 = nullptr;
+        pool.idle.fetch_or(1u, std::memory_order_release);
+      } else {
+        pool.donate(tid);
+      }
+    }
+  }
+  if (pool.err) std::rethrow_exception(pool.err);
+#else
+  (void)bins;
+  work(ctx);
+#endif
+}
+} // namespace flirt24
 
 namespace flirt23 {
 
@@ -1891,6 +2274,14 @@ float p_corr_ratio_smoothed(const volume<float>& vref,
 
   uint64_t local_vox = 0, local_slab = 0, local_bskip = 0, local_zskip = 0, local_unit = 0, local_rows = 0, local_o1 = 0;
 
+#if defined(_OPENMP)
+  LocalStats23 h4_stats{};
+  if (tl_handoff4 && rn_even && tl_handoff4->accepts(nvref) &&
+      tl_handoff4->try_eval(P, numy, sumy, sumy2, h4_stats)) {
+    local_vox = h4_stats.vox; local_slab = h4_stats.slab; local_bskip = h4_stats.bskip;
+    local_zskip = h4_stats.zskip; local_unit = h4_stats.unit; local_rows = h4_stats.rows; local_o1 = h4_stats.o1;
+  } else
+#endif
   // Path A: UF:1-2 2x4 Dynamic-Handoff Sub-Team Dispatch (zero nested omp parallel!)
   if (st_leader != nullptr && nvref >= 250000 && no_bins <= 2048 && flirt23::toggle_2mm_v23()) {
     st_leader->ws.ensure(8, no_bins);
@@ -2117,24 +2508,7 @@ float p_corr_ratio_smoothed(const volume<float>& vref,
     }
   }
 
-  float corr_ratio = 0.0f, var = 0.0f, totsumy = 0.0f, totsumy2 = 0.0f, numtoty = 0.0f;
-  numy[no_bins - 1] += numy[no_bins];
-  sumy[no_bins - 1] += sumy[no_bins];
-  sumy2[no_bins - 1] += sumy2[no_bins];
-  numy[no_bins] = 0.0f; sumy[no_bins] = 0.0f; sumy2[no_bins] = 0.0f;
-
-  for (int b = 0; b < no_bins; ++b) {
-    if (numy[b] > 2.0f) {
-      numtoty += numy[b];
-      totsumy += sumy[b];
-      totsumy2 += sumy2[b];
-      var = (sumy2[b] - sumy[b] * sumy[b] / numy[b]) / (numy[b] - 1);
-      corr_ratio += var * ((float)numy[b]);
-    }
-  }
-  if (numtoty > 0) corr_ratio /= ((float)numtoty);
-  if (numtoty > 1) var = (totsumy2 - totsumy * totsumy / numtoty) / (numtoty - 1);
-  if (var > 0.0f) corr_ratio /= var;
+  const float final_cost = reduce_bins_v24(numy, sumy, sumy2, no_bins);
 
   if (want_prof) {
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2151,7 +2525,6 @@ float p_corr_ratio_smoothed(const volume<float>& vref,
     st.findrangex_o1_hits += local_o1; st.wall_s += dt;
   }
 
-  const float final_cost = ((numtoty <= 1) || (var <= 0.0f)) ? 0.0f : (1.0f - corr_ratio);
   if (use_aff_memo && rn_even) {
     flirt23::aff_cost_cache().store(aff_key, final_cost);
   }
@@ -2159,3 +2532,93 @@ float p_corr_ratio_smoothed(const volume<float>& vref,
 }
 
 }  // namespace NEWIMAGE
+
+
+namespace flirt24 {
+bool corr_lockstep(const NEWIMAGE::volume<float>& ref, const NEWIMAGE::volume<float>& test,
+                   const int* bins, int nb, float smooth, const NEWMAT::Matrix* affine, int n, float* out) {
+#if defined(__AVX512F__)
+  if (n < 2 || n > 16 || nb <= 0 || nb > 256 || !flirt23::check_rn_even_no_ftz_daz()) return false;
+  const unsigned rx = ref.xsize(), ry = ref.ysize(), rz = ref.zsize();
+  const int64_t tx = test.xsize(), ty = test.ysize(), tz = test.zsize();
+  if (!rx || !ry || !rz || rx > 65535u || ry > 65535u || rz > 65535u ||
+      tx < 2 || ty < 2 || tz < 2 || tx > (1<<20) || ty > (1<<20) || tz > (1<<20) ||
+      tx * ty * tz > INT32_MAX) return false;
+  const FlatInterp p{test.fbegin(), int(tx), int(ty), int(tz),
+                     {float(double(tx)-1.0001), float(double(ty)-1.0001), float(double(tz)-1.0001)},
+                     {smooth / test.xdim(), smooth / test.ydim(), smooth / test.zdim()}, test.getpadvalue()};
+  for (const float s : p.sm) if (!(s > 0.f) || !std::isfinite(s)) return false;
+  alignas(64) float a[16][3][4]{}, sx[3][16]{};
+  for (int k = 0; k < n; ++k) {
+    auto& v = a[k];
+    flirt23::fast_iaffbig(ref, test, affine[k], v[0][0],v[0][1],v[0][2],v[0][3],
+                        v[1][0],v[1][1],v[1][2],v[1][3],v[2][0],v[2][1],v[2][2],v[2][3]);
+    if (!finite_bounded_ray(v, rx, ry, rz)) return false;
+    for (int j = 0; j < 3; ++j) sx[j][k] = v[j][0];
+  }
+  struct alignas(64) Bin16 { __m512 num{}, sum{}, sq{}; };
+  Bin16 acc[257]{};
+  const __m512 stepx = _mm512_load_ps(sx[0]), stepy = _mm512_load_ps(sx[1]), stepz = _mm512_load_ps(sx[2]);
+  uint64_t rows = 0, hits = 0;
+  for (unsigned z = 0; z < rz; ++z) {
+    for (unsigned y = 0; y < ry; ++y) {
+      alignas(64) float o[3][16]{};
+      alignas(64) int start[16], stop[16];
+      std::fill_n(start, 16, int(rx)); std::fill_n(stop, 16, -1);
+      unsigned x0 = rx, x1 = 0;
+      for (int k = 0; k < n; ++k) {
+        const auto& v = a[k];
+        for (int j = 0; j < 3; ++j) o[j][k] = y*v[j][1] + z*v[j][2] + v[j][3];
+        unsigned mn, mx;
+        certified_findrangex(mn,mx,o[0][k],o[1][k],o[2][k],sx[0][k],sx[1][k],sx[2][k],
+                                      rx-1,p.b[0],p.b[1],p.b[2],rows,hits);
+        if (mx < mn) continue;
+        start[k] = int(mn); stop[k] = int(mx);
+        x0 = std::min(x0, mn); x1 = std::max(x1, mx);
+        for (int j = 0; j < 3; ++j) o[j][k] += mn * sx[j][k];
+      }
+      const __m512i mn = _mm512_load_si512(start), mx = _mm512_load_si512(stop);
+      __m512 ox = _mm512_load_ps(o[0]), oy = _mm512_load_ps(o[1]), oz = _mm512_load_ps(o[2]);
+      const int* brow = bins + (size_t(z) * ry + y)*rx;
+      for (unsigned x = x0; x <= x1; ++x) {
+        const __m512i vx = _mm512_set1_epi32(int(x));
+        __mmask16 active = _mm512_cmple_epi32_mask(mn, vx) & _mm512_cmple_epi32_mask(vx, mx);
+        const __mmask16 edge = active & (_mm512_cmpeq_epi32_mask(vx, mn) | _mm512_cmpeq_epi32_mask(vx, mx));
+        if (edge) {
+          const __m512i ix = _mm512_maskz_cvttps_epi32(edge, ox), iy = _mm512_maskz_cvttps_epi32(edge, oy),
+                        iz = _mm512_maskz_cvttps_epi32(edge, oz);
+          const __mmask16 ib = _mm512_cmplt_epu32_mask(ix, _mm512_set1_epi32(p.tx-1)) &
+                               _mm512_cmplt_epu32_mask(iy, _mm512_set1_epi32(p.ty-1)) &
+                               _mm512_cmplt_epu32_mask(iz, _mm512_set1_epi32(p.tz-1));
+          active &= ~(edge & ~ib);
+        }
+        if (active) {
+          const __m512 v = interpolate(p, active, active, _mm512_setzero_si512(), ox, oy, oz);
+          const __m512 w = _mm512_maskz_mov_ps(active, weights(p, active, ox, oy, oz));
+          auto& b = acc[brow[x]];
+          lockstep_add(b.num, b.sum, b.sq, w, v);
+        }
+        // Advance even rejected xmin endpoints, but not lanes before their xmin.
+        const __mmask16 step = _mm512_cmple_epi32_mask(mn, vx) & _mm512_cmplt_epi32_mask(vx, mx);
+        ox = _mm512_mask_add_ps(ox, step, ox, stepx);
+        oy = _mm512_mask_add_ps(oy, step, oy, stepy);
+        oz = _mm512_mask_add_ps(oz, step, oz, stepz);
+      }
+    }
+  }
+  alignas(64) float num[257][16], sum[257][16], sq[257][16];
+  for (int b = 0; b <= nb; ++b) {
+    _mm512_store_ps(num[b], acc[b].num); _mm512_store_ps(sum[b], acc[b].sum); _mm512_store_ps(sq[b], acc[b].sq);
+  }
+  for (int j = 0; j < n; ++j) {
+    float nn[257], ss[257], qq[257];
+    for (int b = 0; b <= nb; ++b) { nn[b] = num[b][j]; ss[b] = sum[b][j]; qq[b] = sq[b][j]; }
+    out[j] = static_cast<float>(1.0 - double(NEWIMAGE::reduce_bins_v24(nn, ss, qq, nb)));
+  }
+  return true;
+#else
+  (void)ref; (void)test; (void)bins; (void)nb; (void)smooth; (void)affine; (void)n; (void)out;
+  return false;
+#endif
+}
+} // namespace flirt24

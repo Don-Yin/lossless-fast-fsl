@@ -9,6 +9,8 @@
 #include "NewNifti/nifti1.h"
 
 #include <zlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #if defined(__linux__)
 #include <sched.h>
 #endif
@@ -28,6 +30,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 extern "C" {
@@ -48,7 +51,7 @@ void fast_prep_f_pass2_v22(const void* raw_vox, int fx, int fy, int fz, int dtyp
                            float* data_f, uint8_t* mask_f, float* logimg_f,
                            int64_t* fi_out, float* yy_out, int64_t* nb_out,
                            float* orig_f_opt);
-int kmeans_v23(const float* yy, const int64_t* fi, int64_t nb, int64_t nvox, int64_t full_nvox,
+int kmeans_v24(const float* yy, const int64_t* fi, int64_t nb, int64_t nvox, int64_t full_nvox,
                float* mu_out, float* var_out, float* post_f_opt, int write_paos);
 void kernel(float sigma, int radius, double* out);
 void bias_inputs_f_aos_v23(const float* y_f, const float* post_f_opt, const uint8_t* mask_f,
@@ -63,7 +66,7 @@ void convolve_bias_pair_f_v23(float* cov_f, float* res_f,
                               int nx, int ny, int nz, uint64_t mask_epoch,
                               float* bias_f_out, const float* logimg_f_opt, float* corrected_f_opt,
                               double* sub_timings_out);
-void tanaka_dag_v23(const float* image, const uint8_t* mask, const float* mean, const float* variance,
+void tanaka_dag_v24(const float* image, const uint8_t* mask, const float* mean, const float* variance,
                     float beta, const float* weights, int nx, int ny, int nz, int sweeps,
                     uint64_t mask_epoch, float* post_opt, int64_t* stats_out);
 void means_active_aos_v22(const float* y_f, const int64_t* active_fi,
@@ -171,34 +174,83 @@ void read_nifti_file_bytes(const std::string& path, RawNiftiBuffer& out) {
   }
 }
 
-double det3x3(const double m[3][3]) {
-  return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-       - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-       + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+float det3x3_fsl(const float m[3][3]) {
+  const double a = m[0][0], b = m[0][1], c = m[0][2];
+  const double d = m[1][0], e = m[1][1], f = m[1][2];
+  const double g = m[2][0], h = m[2][1], i = m[2][2];
+  return static_cast<float>(a * e * i - a * h * f - d * b * i + d * h * c + g * b * f - g * e * c);
 }
 
 bool compute_reverse_x_from_header(const nifti_1_header& hdr) {
-  double m[3][3] = {{0.0}};
-  if (hdr.sform_code > 0) {
-    m[0][0] = hdr.srow_x[0]; m[0][1] = hdr.srow_x[1]; m[0][2] = hdr.srow_x[2];
-    m[1][0] = hdr.srow_y[0]; m[1][1] = hdr.srow_y[1]; m[1][2] = hdr.srow_y[2];
-    m[2][0] = hdr.srow_z[0]; m[2][1] = hdr.srow_z[1]; m[2][2] = hdr.srow_z[2];
-  } else if (hdr.qform_code > 0) {
+  bool has_s = (hdr.sform_code > 0);
+  bool has_q = (hdr.qform_code > 0);
+  float ds = 0.0f, dq = 0.0f;
+  if (has_s) {
+    const float ms[3][3] = {
+        {hdr.srow_x[0], hdr.srow_x[1], hdr.srow_x[2]},
+        {hdr.srow_y[0], hdr.srow_y[1], hdr.srow_y[2]},
+        {hdr.srow_z[0], hdr.srow_z[1], hdr.srow_z[2]},
+    };
+    ds = det3x3_fsl(ms);
+  }
+  if (has_q) {
     const float qfac = (hdr.pixdim[0] != 0.0f) ? hdr.pixdim[0] : 1.0f;
     const NiftiIO::mat44 qm = NiftiIO::legacy::nifti_quatern_to_mat44(
         hdr.quatern_b, hdr.quatern_c, hdr.quatern_d,
         hdr.qoffset_x, hdr.qoffset_y, hdr.qoffset_z,
         hdr.pixdim[1], hdr.pixdim[2], hdr.pixdim[3], qfac);
+    float mq[3][3];
     for (int r = 0; r < 3; ++r) {
-      for (int c = 0; c < 3; ++c) m[r][c] = static_cast<double>(qm.m[r][c]);
+      for (int c = 0; c < 3; ++c) mq[r][c] = qm.m[r][c];
     }
-  } else {
-    // Match NiBabel get_base_affine() radiological fallback: diag(-pixdim[1], +pixdim[2], +pixdim[3])
-    m[0][0] = -static_cast<double>(std::fabs(hdr.pixdim[1]));
-    m[1][1] = static_cast<double>(std::fabs(hdr.pixdim[2]));
-    m[2][2] = static_cast<double>(std::fabs(hdr.pixdim[3]));
+    dq = det3x3_fsl(mq);
   }
-  return det3x3(m) > 0.0;
+  if (!has_s && !has_q) return false;
+  const float chosen = has_s ? ds : dq;
+  if (!std::isfinite(chosen) || chosen < 1e-12f) return false;
+  if (has_s && has_q) {
+    const float prod = static_cast<float>(static_cast<double>(ds) * static_cast<double>(dq));
+    return prod >= 1e-12f;
+  }
+  return true;
+}
+
+bool fsl_load_extensions() {
+  const char* v = std::getenv("FSL_LOAD_NIFTI_EXTENSIONS");
+  return v != nullptr && std::atoi(v) != 0;
+}
+
+void publish_raw_mirror_meta(const std::string& raw_path, const std::string& gz_path, size_t expected_raw_size) {
+  struct stat rst{}, gst{};
+  if (::stat(raw_path.c_str(), &rst) != 0 || !S_ISREG(rst.st_mode) ||
+      static_cast<size_t>(rst.st_size) != expected_raw_size) {
+    return;
+  }
+  if (::stat(gz_path.c_str(), &gst) != 0 || !S_ISREG(gst.st_mode)) return;
+#if defined(__APPLE__)
+  const auto mt = gst.st_mtimespec;
+#else
+  const auto mt = gst.st_mtim;
+#endif
+  const std::string meta_path = raw_path + ".meta";
+  const std::string tmp_path = meta_path + ".tmp." + std::to_string(::getpid());
+  const std::string key =
+      std::to_string(static_cast<uint64_t>(gst.st_dev)) + ":" +
+      std::to_string(static_cast<uint64_t>(gst.st_ino)) + ":" +
+      std::to_string(static_cast<uint64_t>(gst.st_size)) + ":" +
+      std::to_string(static_cast<int64_t>(mt.tv_sec)) + ":" +
+      std::to_string(static_cast<int64_t>(mt.tv_nsec)) + ":" +
+      std::to_string(static_cast<uint64_t>(rst.st_dev)) + ":" +
+      std::to_string(static_cast<uint64_t>(rst.st_ino)) + "\n";
+  FILE* fp = std::fopen(tmp_path.c_str(), "wb");
+  if (!fp) return;
+  const bool ok_w = (std::fwrite(key.data(), 1, key.size(), fp) == key.size());
+  const bool ok_c = (std::fclose(fp) == 0);
+  if (ok_w && ok_c) {
+    if (std::rename(tmp_path.c_str(), meta_path.c_str()) != 0) std::remove(tmp_path.c_str());
+  } else {
+    std::remove(tmp_path.c_str());
+  }
 }
 
 void apply_newnifti_qform_roundtrip(nifti_1_header& hdr) {
@@ -250,16 +302,27 @@ std::array<float, 18> build_stencil_weights(double dx, double dy, double dz) {
 
 template <typename SrcT>
 void convert_to_float_buf(const uint8_t* src_bytes, size_t n,
-                          double slope, double inter, bool has_slope, bool has_inter,
+                          float slope_f, float inter_f, bool do_scale,
                           std::vector<float>& dst) {
   dst.resize(n);
   for (size_t i = 0; i < n; ++i) {
     SrcT raw{};
     std::memcpy(&raw, src_bytes + i * sizeof(SrcT), sizeof(SrcT));
-    double v = static_cast<double>(raw);
-    if (has_slope) v *= slope;
-    if (has_inter) v += inter;
-    dst[i] = static_cast<float>(v);
+    if constexpr (std::is_same_v<SrcT, double>) {
+      double v = raw;
+      if (do_scale) {
+        const double prod = v * static_cast<double>(slope_f);
+        v = prod + static_cast<double>(inter_f);
+      }
+      dst[i] = static_cast<float>(v);
+    } else {
+      float v = static_cast<float>(raw);
+      if (do_scale) {
+        const float prod = v * slope_f;
+        v = prod + inter_f;
+      }
+      dst[i] = v;
+    }
   }
 }
 
@@ -367,10 +430,11 @@ FastResult run_fast_vbm(const FastOptions& opts) {
     throw std::runtime_error("NIfTI vox_offset exceeds file size: " + opts.brain_path);
   }
 
-  // Capture trailing extension bytes (normally 4 zero extender bytes for vox_offset == 352)
-  const size_t out_hdr_len = std::max<size_t>(352, vox_off);
+  // Drop extensions by default unless FSL_LOAD_NIFTI_EXTENSIONS is nonzero (matches FSL NewNifti)
+  const bool keep_ext = fsl_load_extensions();
+  const size_t out_hdr_len = keep_ext ? std::max<size_t>(352, vox_off) : 352u;
   std::vector<uint8_t> ext_tail(out_hdr_len - sizeof(nifti_1_header), 0);
-  if (vox_off > sizeof(nifti_1_header)) {
+  if (keep_ext && vox_off > sizeof(nifti_1_header)) {
     std::memcpy(ext_tail.data(),
                 raw_file.data() + sizeof(nifti_1_header),
                 vox_off - sizeof(nifti_1_header));
@@ -378,14 +442,17 @@ FastResult run_fast_vbm(const FastOptions& opts) {
 
   const bool reverse_x = compute_reverse_x_from_header(hdr_src);
 
+  const bool is_f32_src = (hdr_src.datatype == NIFTI_TYPE_FLOAT32);
+  float slope_f = hdr_src.scl_slope;
+  float inter_f = std::isnan(hdr_src.scl_inter) ? 0.0f : hdr_src.scl_inter;
+  bool do_scale = false;
+  if (std::isfinite(slope_f) && std::fabs(slope_f) >= 1e-30f) {
+    const bool identity_scale =
+        (slope_f == 1.0f) && (inter_f == 0.0f || (is_f32_src && std::fabs(inter_f) <= 1e-30f));
+    do_scale = !identity_scale;
+  }
   double slope = 1.0, inter = 0.0;
   int has_slope = 0, has_inter = 0;
-  if (!(hdr_src.scl_slope == 0.0f || std::isnan(hdr_src.scl_slope))) {
-    slope = static_cast<double>(hdr_src.scl_slope);
-    inter = std::isnan(hdr_src.scl_inter) ? 0.0 : static_cast<double>(hdr_src.scl_inter);
-    has_slope = (slope != 1.0) ? 1 : 0;
-    has_inter = (inter != 0.0) ? 1 : 0;
-  }
 
   const uint8_t* raw_vox_bytes = raw_file.data() + vox_off;
   const size_t avail_bytes = raw_file.size() - vox_off;
@@ -393,63 +460,59 @@ FastResult run_fast_vbm(const FastOptions& opts) {
   const void* raw_vox_ptr = nullptr;
   int dtype_code = -1;
 
-  if (hdr_src.datatype == NIFTI_TYPE_FLOAT32 && (vox_off % 4 == 0)) {
+  if (!do_scale && hdr_src.datatype == NIFTI_TYPE_FLOAT32 && (vox_off % 4 == 0)) {
     if (avail_bytes < static_cast<size_t>(full_nvox) * 4u) {
       throw std::runtime_error("Truncated float32 NIfTI payload: " + opts.brain_path);
     }
     raw_vox_ptr = raw_vox_bytes;
     dtype_code = 0;
-  } else if (hdr_src.datatype == NIFTI_TYPE_INT16 && (vox_off % 2 == 0)) {
+  } else if (!do_scale && hdr_src.datatype == NIFTI_TYPE_INT16 && (vox_off % 2 == 0)) {
     if (avail_bytes < static_cast<size_t>(full_nvox) * 2u) {
       throw std::runtime_error("Truncated int16 NIfTI payload: " + opts.brain_path);
     }
     raw_vox_ptr = raw_vox_bytes;
     dtype_code = 1;
   } else {
-    // Universal fallback for any other scalar NIfTI-1 type or unaligned vox_offset
+    // Universal fallback for scaled inputs, other scalar NIfTI-1 types, or unaligned vox_offset
     const size_t n = static_cast<size_t>(full_nvox);
     switch (hdr_src.datatype) {
       case NIFTI_TYPE_FLOAT32:
         if (avail_bytes < n * 4u) throw std::runtime_error("Truncated float32 payload");
-        convert_to_float_buf<float>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<float>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_INT16:
         if (avail_bytes < n * 2u) throw std::runtime_error("Truncated int16 payload");
-        convert_to_float_buf<int16_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<int16_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_UINT8:
         if (avail_bytes < n) throw std::runtime_error("Truncated uint8 payload");
-        convert_to_float_buf<uint8_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<uint8_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_INT32:
         if (avail_bytes < n * 4u) throw std::runtime_error("Truncated int32 payload");
-        convert_to_float_buf<int32_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<int32_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_FLOAT64:
         if (avail_bytes < n * 8u) throw std::runtime_error("Truncated float64 payload");
-        convert_to_float_buf<double>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<double>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_UINT16:
         if (avail_bytes < n * 2u) throw std::runtime_error("Truncated uint16 payload");
-        convert_to_float_buf<uint16_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<uint16_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_INT8:
         if (avail_bytes < n) throw std::runtime_error("Truncated int8 payload");
-        convert_to_float_buf<int8_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<int8_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       case NIFTI_TYPE_UINT32:
         if (avail_bytes < n * 4u) throw std::runtime_error("Truncated uint32 payload");
-        convert_to_float_buf<uint32_t>(raw_vox_bytes, n, slope, inter, has_slope != 0, has_inter != 0, fallback_f32);
+        convert_to_float_buf<uint32_t>(raw_vox_bytes, n, slope_f, inter_f, do_scale, fallback_f32);
         break;
       default:
         throw std::runtime_error("Unsupported NIfTI datatype code: " + std::to_string(hdr_src.datatype));
     }
     raw_vox_ptr = fallback_f32.data();
     dtype_code = 0;
-    slope = 1.0;
-    inter = 0.0;
-    has_slope = 0;
-    has_inter = 0;
   }
 
   int32_t bb6[6] = {0, 0, 0, 0, 0, 0};
@@ -511,7 +574,7 @@ FastResult run_fast_vbm(const FastOptions& opts) {
   const auto t_km0 = Clock::now();
   std::array<float, 4> mu{0.0f, 0.0f, 0.0f, 0.0f};
   std::array<float, 4> var{0.0f, 0.0f, 0.0f, 0.0f};
-  const int rc_km = kmeans_v23(
+  const int rc_km = kmeans_v24(
       yy_buf.data(), fi_buf.data(), nb_cnt, nvox, full_nvox,
       mu.data(), var.data(), nullptr, 1);
   if (rc_km != 0) {
@@ -560,7 +623,7 @@ FastResult run_fast_vbm(const FastOptions& opts) {
   auto do_tanaka = [&](float beta_v) {
     const auto tt0 = Clock::now();
     int64_t st_arr[2] = {0, 0};
-    tanaka_dag_v23(
+    tanaka_dag_v24(
         corrected_f.data(), mask_f_u8.data(), mu.data(), var.data(),
         beta_v, weights.data(), nx, ny, nz, 5, mask_epoch, nullptr, st_arr);
     tm.tanaka_s += elapsed_s(tt0);
@@ -685,6 +748,8 @@ FastResult run_fast_vbm(const FastOptions& opts) {
   if (!opts.raw_dir.empty()) {
     std::filesystem::create_directories(opts.raw_dir);
     raw_pve1_path = (std::filesystem::path(opts.raw_dir) / "brain_pve_1.nii.gz.raw").string();
+    std::remove((raw_pve1_path + ".meta").c_str());
+    std::remove(raw_pve1_path.c_str());
   }
   const char* raw_pve1_cstr = raw_pve1_path.empty() ? nullptr : raw_pve1_path.c_str();
 
@@ -700,6 +765,11 @@ FastResult run_fast_vbm(const FastOptions& opts) {
         c_paths, c_hdrs, c_hdr_lens, raw_pve1_cstr);
     if (rc != 0) {
       throw std::runtime_error("fast_pack_write_pve1_v23 failed with code " + std::to_string(rc));
+    }
+    if (!raw_pve1_path.empty()) {
+      publish_raw_mirror_meta(
+          raw_pve1_path, out_paths[6],
+          static_cast<size_t>(c_hdr_lens[6]) + static_cast<size_t>(full_nvox) * 4u);
     }
     auto handle = std::make_unique<FastAsyncHandle>();
     const int n_bg = std::min(2, std::max(1, nthreads));
@@ -729,6 +799,11 @@ FastResult run_fast_vbm(const FastOptions& opts) {
         c_paths, c_hdrs, c_hdr_lens, raw_pve1_cstr);
     if (rc != 0) {
       throw std::runtime_error("fast_pack_write_v22 failed with code " + std::to_string(rc));
+    }
+    if (!raw_pve1_path.empty()) {
+      publish_raw_mirror_meta(
+          raw_pve1_path, out_paths[6],
+          static_cast<size_t>(c_hdr_lens[6]) + static_cast<size_t>(full_nvox) * 4u);
     }
   }
 

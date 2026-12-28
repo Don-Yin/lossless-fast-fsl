@@ -161,3 +161,4 @@ void means_indexed(const float* y, const float* post, const int64_t* index, int6
 #include "fast_v22_math.hpp"
 
 #include "fast_v23_math.hpp"
+#include "fast_v24_math.hpp"
