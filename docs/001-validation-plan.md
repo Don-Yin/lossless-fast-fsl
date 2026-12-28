@@ -2,9 +2,9 @@
 
 All **81 paired runs** passed: **1,053 NIfTI volumes** and **162 numeric files** matched unmodified original FSL 6.0.7.18 bitwise identically (`0` differing bits, `0` sign-bit flips and exact spatial headers). The primary suite verified **54 paired runs across 16 multi-site IXI adult T1 scans** (`702 / 702` human brain NIfTIs and `108 / 108` numeric files) under simultaneous multi-worker execution (`8×1`, `4×2`, `1×8`) and balanced single-core isolation (`1×1`). A secondary stress suite verified **27 paired runs across three isotropic 1 mm brains** (MNI152, warped/biased/cropped MNI152 and OMM-1; `351 / 351` NIfTIs and `54 / 54` numeric files), including controls and forced full decompression.
 
-![Paired original FSL and lossless-fast-fsl outputs across seven canonical axial planes in native subject space (IXI002) and MNI common space (IXI035), plus two 1-ULP clinical MRI edge cases](assets/bit-exact-parity.png)
+![Paired original FSL, lossless-fast-fsl and exact zero difference maps across seven canonical axial planes in MNI152 common space (IXI035)](assets/bit-exact-parity.png)
 
-The top and middle sections compare paired original and accelerated outputs across all seven canonical axial planes (`z = −34` to `+50` mm) beside their 3D cortical surfaces in native subject space (`IXI002`, Guy's 1.5 T restored T1; 0 / 9.83M voxels differ) and MNI common space (`IXI035`, IOP 1.5 T modulated grey matter; 0 / 903k voxels differ). The bottom section documents the two 1-ULP clinical edge cases identified on hospital scans and resolved before the 54-run IXI sweep.
+The figure compares paired original and accelerated outputs across all seven canonical axial planes (`z = −34` to `+50` mm) beside the 3D cortical surface in MNI152 common space (`IXI035`, IOP 1.5 T modulated grey matter; 0 / 902,629 voxels differ).
 
 ## Equivalence criteria
 
@@ -45,13 +45,6 @@ Across two simultaneous eight-brain waves, compute makespan fell from `92.27 s/b
 | Institute of Psychiatry (1.5 T GE) | 5 | 73.13 | 4.86 s/brain (**15.05×**) | 5.04 s/brain (**14.52×**) | 5.81 s/brain (**12.59×**) |
 
 ![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 39.2 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
-
-## Two 1-ULP edge cases identified on clinical scans
-
-Running the bitwise verifier on oblique multi-site IXI acquisitions exposed two 1-ULP boundary cases that never occurred on axis-aligned templates:
-
-1. **Oblique scanner `qform` round-trip (`IXI002-Guys-0828`):** Copying the skull-stripped header verbatim into FAST outputs differed by 1 ULP in `quatern_b` (`0xB2A1A1A7` vs original `0xB2A1A1A6`, `max |Δ qform| = 4.26 × 10⁻¹⁵`) because FSL's `NewNifti` performs a `quatern -> mat44 -> quatern` round-trip on save. Replicating that exact round-trip (10 µs) eliminated the mismatch across all 16 scans.
-2. **Six-decimal rounding midpoint (`IXI012-HH-1211` `.msf`):** Narrowing the warp-summary mean from `double` (`3.316303570`, formatting as `3.316304`) to `float32` (`3.316303492`, a `7.8 × 10⁻⁸` shift) crossed the `3.316303500` rounding boundary and formatted as `3.316303` (`Δ = −10⁻⁶`). Preserving `double` precision resolved it across all 16 scans.
 
 ## Secondary 1 mm template stress checks
 

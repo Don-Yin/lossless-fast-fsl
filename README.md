@@ -40,7 +40,7 @@ make FSLDIR="$FSLDIR"
 
 | Read more | |
 |---|---|
-| [How it works](docs/000-context.md) | Ordered replay, AVX-512 kernels and two clinical 1-ULP fixes |
+| [How it works](docs/000-context.md) | Ordered replay, AVX-512 kernels and equal-core timing |
 | [Validation](docs/001-validation-plan.md) | Full 81-run parity record (1,053 NIfTIs) and CLI checks |
 | [Licences](THIRD_PARTY_LICENSES.md) | MIT (original code) and non-commercial [FSL Licence](LICENCE.FSL) |
 | [Citation](CITATION.cff) | How to cite this software (DOI [`10.5281/zenodo.25696685`](https://doi.org/10.5281/zenodo.25696685)) |

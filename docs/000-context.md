@@ -19,13 +19,6 @@ Rounding one subtotal per chunk before combining across chunks shifts the sum by
 
 All arithmetic uses IEEE 754 round-to-nearest, ties-to-even, compiled with `-fno-fast-math -ffp-contract=off` and verified MXCSR state (flush-to-zero and denormals-are-zero disabled). Instruction audits confirmed zero contracted fused multiply-adds in the numerical kernels, and [paired binary checks](001-validation-plan.md) verify the compiled executable end to end.
 
-## Two 1-ULP edge cases identified on clinical hospital MRI
-
-Expanding validation from axis-aligned 1 mm templates to multi-site clinical IXI scans identified two 1-ULP discrepancies that went undetected across all 27 template runs:
-
-1. **Oblique scanner `qform` quaternion round-trip (`IXI002-Guys-0828`).** Axis-aligned MNI152 and OMM-1 templates have diagonal `qform` matrices, masking the `quatern -> mat44 -> quatern` conversion performed internally by FSL's `NewNifti` library when saving FAST outputs. On oblique clinical scans, copying the input header verbatim differed by **1 ULP** in `quatern_b` (`0xB2A1A1A7` vs original `0xB2A1A1A6`, `XOR = 0x00000001`, `max |Δ qform| = 4.26 × 10⁻¹⁵`) even while all 9,830,400 voxel words matched bitwise identically. Applying FSL's exact `NewNifti` round-trip (10 µs) brought every header across all 16 IXI scans to `0.0` exact parity.
-2. **Six-decimal rounding midpoint crossing (`IXI012-HH-1211`).** Original `fslstats` computes the warp-summary mean (`.msf`) in `double` precision (`3.316303570`, formatting as `3.316304`). Narrowing that intermediate to `float32` yielded `3.316303492`: a shift of `7.8 × 10⁻⁸`, sufficient to cross the `3.316303500` rounding midpoint on `IXI012` and output `3.316303` (`Δ = −10⁻⁶`). Preserving `double` precision resolved the discrepancy across all 16 scans.
-
 ## Equal-core timing measurements
 
 ![Single-core runtime per scan across 16 multi-site IXI scans: 587 s for original FSL versus 39.2 s for lossless-fast-fsl](assets/benchmark-equal-core.png)
@@ -44,6 +37,6 @@ As a secondary reference on three isotropic 1 mm brains (MNI152, a warped, biase
 
 ## Standalone C++17 CLI and build boundary
 
-The packaged `lossless-fast-fsl` command-line executable (`native/src/cli_main.cpp` and `native/src/fast_driver.cpp`) runs all four VBM stages natively in C++17 / AVX-512 without any Python or PyTorch runtime dependency. Both clinical 1-ULP fixes (`libfsl-NewNifti` oblique `qform` round-trip in FAST and double-precision `.msf` summaries in post-processing) are compiled directly into the standalone binaries.
+The packaged `lossless-fast-fsl` command-line executable (`native/src/cli_main.cpp` and `native/src/fast_driver.cpp`) runs all four stages natively in C++17 / AVX-512 without any Python or PyTorch runtime dependency.
 
 The repository follows a two-track licence boundary (`LICENSE` and verbatim `LICENCE.FSL`): original standalone C++17 code is MIT-licensed, whereas `native/patches/` and any binaries linked against FSL 6.0.7.18 are governed strictly by the University of Oxford non-commercial FSL Licence (zero financial return, no precompiled FSL binaries distributed). Running `make FSLDIR="$FSLDIR"` (or `cmake -B build -DFSLDIR="$FSLDIR" && cmake --build build`) copies unmodified files from the user's local `$FSLDIR/src/` into `build/patched_src/`, applies the four unified patches in `native/patches/` with `--fuzz=0`, compiles with `-fno-fast-math -ffp-contract=off`, and audits all seven built artifacts with `scripts/audit_zero_fma.sh` to enforce zero contracted FMAs. See [the validation report](001-validation-plan.md) for the full parity record and [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md) for upstream notices. Version 1.0.0 is archived on Zenodo (DOI `10.5281/zenodo.25696685`; see `CITATION.cff`).
