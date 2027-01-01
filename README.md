@@ -45,4 +45,18 @@ make FSLDIR="$FSLDIR"
 | [Licences](THIRD_PARTY_LICENSES.md) | MIT (original code) and non-commercial [FSL Licence](LICENCE.FSL) |
 | [Citation](CITATION.cff) | How to cite this software (DOI [`10.5281/zenodo.25696685`](https://doi.org/10.5281/zenodo.25696685)) |
 
+## Citation
+
+```bibtex
+@software{yin2026losslessfastfsl,
+  author    = {Yin, Don and Tsvetanov, Kamen A.},
+  title     = {{lossless-fast-fsl}: Bit-exact CPU acceleration for FSL voxel-based morphometry},
+  year      = {2026},
+  publisher = {Zenodo},
+  version   = {1.0.0},
+  doi       = {10.5281/zenodo.25696685},
+  url       = {https://github.com/Don-Yin/lossless-fast-fsl}
+}
+```
+
 Original standalone code is under the [MIT License](LICENSE); FSL 6.0.7.18 patches (`native/patches/`) and FSL-linked builds are strictly non-commercial under the University of Oxford [FSL Licence](LICENCE.FSL).
